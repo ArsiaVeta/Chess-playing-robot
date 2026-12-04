@@ -82,3 +82,30 @@ def test_real_vision_manual_capture_and_retry(retry):
 def test_cli_accepts_experimental_confidence():
     args = build_parser().parse_args(["--empty", "empty.png", "--min-confidence", "0.5"])
     assert args.min_confidence == 0.5
+
+def test_recorded_reply_advances_only_after_confirmation():
+    from src.controller.camera_demo import RecordedReply, RecordedRobotTurn
+
+    game = ChessGame()
+    game.push("e2e4")
+    arm = MockArm(game.board)
+    engine = RecordedReply("d7d5")
+    assert engine.choose_move(game.board) == chess.Move.from_uci("d7d5")
+    assert not arm.log
+
+    events = []
+
+    class Clip:
+        def advance_to(self, seconds):
+            events.append(("seek", seconds))
+
+    manual = RecordedRobotTurn(game, arm, Clip(), 9.03, prompt=lambda _: events.append("enter"))
+    manual.after(None)
+    assert events == ["enter", ("seek", 9.03)]
+
+
+def test_recorded_reply_must_be_legal():
+    from src.controller.camera_demo import RecordedReply
+
+    with pytest.raises(ValueError, match="невозможен"):
+        RecordedReply("d7d5").choose_move(chess.Board())

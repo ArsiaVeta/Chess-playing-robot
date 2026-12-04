@@ -115,3 +115,23 @@ class VideoSource(_CaptureSource):
         super().__init__(str(path), f"видеофайл: {path}")
         fps = self._capture.get(cv2.CAP_PROP_FPS)
         self.frames_per_second = fps if math.isfinite(fps) and fps > 0 else None
+        self.exhausted = False
+
+    def _read_image(self) -> np.ndarray | None:
+        if self.exhausted:
+            return None
+        image = super()._read_image()
+        self.exhausted = image is None
+        return image
+
+    def advance_to(self, seconds: float) -> None:
+        if not math.isfinite(seconds) or seconds < 0:
+            raise ValueError("Время кадра должно быть неотрицательным")
+        if self.frames_per_second is None:
+            raise ValueError("Не удалось определить частоту кадров видео")
+        index = math.ceil(seconds * self.frames_per_second)
+        if index < self._next_id:
+            raise ValueError("Метка записанного ответа находится раньше текущего кадра")
+        while self._next_id < index:
+            if self.read() is None:
+                raise ValueError("Видео закончилось до указанной метки")
