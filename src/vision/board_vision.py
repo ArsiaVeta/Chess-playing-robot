@@ -29,19 +29,23 @@ class BoardVision:
         stable_frames: int = 3,
         motion_threshold: float = 4.0,
         obstruction_area: float = 2.75,
+        compensate_lighting: bool = False,
     ) -> None:
         if not 0 < transition_threshold <= replacement_threshold < 255:
             raise ValueError("Проверь пороги сравнения кадров")
         self._source = source
         self._corners = check_corners(corners)
         self._image_size = image_size
-        self._occupancy = OccupancyDetector(empty_board, threshold=occupancy_threshold, offset=offset)
+        self._occupancy = OccupancyDetector(
+            empty_board, threshold=occupancy_threshold, offset=offset,
+            compensate_lighting=compensate_lighting,
+        )
         self._board_size = empty_board.shape[0]
         self._transition_threshold = transition_threshold
         self._replacement_threshold = replacement_threshold
         self._stability = StabilityCheck(
             empty_board, stable_frames=stable_frames, motion_threshold=motion_threshold,
-            obstruction_area=obstruction_area,
+            obstruction_area=obstruction_area, compensate_lighting=compensate_lighting,
         )
         self._reference: tuple[BoardObservation, np.ndarray] | None = None
         self._pending: dict[int, tuple[ReferenceType[BoardObservation], np.ndarray]] = {}

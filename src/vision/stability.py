@@ -3,6 +3,8 @@ import math
 import cv2
 import numpy as np
 
+from src.vision.lighting import BoardLighting
+
 
 _SAMPLE_SIZE = 160
 _PIXELS_PER_CELL = _SAMPLE_SIZE // 8
@@ -22,6 +24,7 @@ class StabilityCheck:
         stable_frames: int,
         motion_threshold: float,
         obstruction_area: float,
+        compensate_lighting: bool = False,
     ) -> None:
         if isinstance(stable_frames, bool) or not isinstance(stable_frames, int) or stable_frames < 2:
             raise ValueError("Для устойчивости нужно не меньше двух кадров")
@@ -31,6 +34,7 @@ class StabilityCheck:
             raise ValueError("Площадь перекрытия должна быть больше 0 и не больше 64 клеток")
 
         self._empty = _sample(empty_board)
+        self._lighting = BoardLighting(self._empty) if compensate_lighting else None
         self._stable_frames = stable_frames
         self._motion_threshold = motion_threshold
         self._obstruction_pixels = obstruction_area * _PIXELS_PER_CELL**2
@@ -42,6 +46,8 @@ class StabilityCheck:
 
     def accept(self, board: np.ndarray) -> bool:
         sample = _sample(board)
+        if self._lighting is not None:
+            sample = self._lighting.normalize(sample)
         foreground_difference = cv2.absdiff(sample, self._empty).mean(axis=2)
         foreground = np.uint8(foreground_difference >= 30)
         foreground = cv2.morphologyEx(foreground, cv2.MORPH_OPEN, _OPEN_KERNEL)

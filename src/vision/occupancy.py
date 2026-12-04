@@ -25,13 +25,15 @@ class OccupancyDetector:
         *,
         threshold: float = 8.0,
         offset: tuple[float, float] = (0.0, 0.0),
+        compensate_lighting: bool = False,
     ) -> None:
         if not 0 < threshold < 255:
             raise ValueError("Порог должен быть больше 0 и меньше 255")
 
         self.threshold = threshold
         self.offset = tuple(offset)
-        self._comparator = CellComparator(empty_board, self.offset)
+        self.compensate_lighting = compensate_lighting
+        self._comparator = CellComparator(empty_board, self.offset, compensate_lighting=compensate_lighting)
 
     def analyze(self, board: np.ndarray) -> OccupancyResult:
         scores = self._comparator.compare(board)
@@ -66,12 +68,16 @@ def main() -> int:
     parser.add_argument("--threshold", type=float, default=8.0, help="порог занятости")
     parser.add_argument("--offset", type=float, nargs=2, default=(0.0, 0.0), metavar=("X", "Y"),
                         help="смещение зоны проверки в долях клетки на выпрямленной доске")
+    parser.add_argument("--compensate-lighting", action="store_true", help="учесть изменение освещения")
     parser.add_argument("--preview-dir", type=Path, help="папка для картинок с результатами")
     args = parser.parse_args()
     try:
         corners, image_size = load_calibration(args.calibration)
         reference = load_warped_board(args.empty, corners, image_size)
-        detector = OccupancyDetector(reference, threshold=args.threshold, offset=tuple(args.offset))
+        detector = OccupancyDetector(
+            reference, threshold=args.threshold, offset=tuple(args.offset),
+            compensate_lighting=args.compensate_lighting,
+        )
         if args.preview_dir is not None:
             args.preview_dir.mkdir(parents=True, exist_ok=True)
         for index, path in enumerate(args.images, start=1):

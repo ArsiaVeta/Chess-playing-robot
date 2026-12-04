@@ -31,7 +31,9 @@ def detect_changes(
 
     before_occupied = occupancy.analyze(before).occupied
     after_occupied = occupancy.analyze(after).occupied
-    scores = CellComparator(before, occupancy.offset).compare(after)
+    scores = CellComparator(
+        before, occupancy.offset, compensate_lighting=occupancy.compensate_lighting
+    ).compare(after)
     changed = set()
     for square, score in scores.items():
         was_occupied = before_occupied[square]
@@ -69,6 +71,7 @@ def main() -> int:
     parser.add_argument("--transition-threshold", type=float, default=8.0)
     parser.add_argument("--replacement-threshold", type=float, default=20.0)
     parser.add_argument("--offset", type=float, nargs=2, default=(0.0, 0.0), metavar=("X", "Y"))
+    parser.add_argument("--compensate-lighting", action="store_true", help="учесть изменение освещения")
     parser.add_argument("--preview", type=Path, help="куда сохранить картинку до и после в PNG")
     args = parser.parse_args()
     try:
@@ -76,7 +79,10 @@ def main() -> int:
         reference = load_warped_board(args.empty, corners, image_size)
         before = load_warped_board(args.before, corners, image_size)
         after = load_warped_board(args.after, corners, image_size)
-        occupancy = OccupancyDetector(reference, threshold=args.occupancy_threshold, offset=tuple(args.offset))
+        occupancy = OccupancyDetector(
+            reference, threshold=args.occupancy_threshold, offset=tuple(args.offset),
+            compensate_lighting=args.compensate_lighting,
+        )
         result = detect_changes(
             before, after, occupancy,
             transition_threshold=args.transition_threshold,
