@@ -72,6 +72,7 @@ def main() -> int:
     parser.add_argument("--replacement-threshold", type=float, default=20.0)
     parser.add_argument("--offset", type=float, nargs=2, default=(0.0, 0.0), metavar=("X", "Y"))
     parser.add_argument("--compensate-lighting", action="store_true", help="учесть изменение освещения")
+    parser.add_argument("--enhance-dark-contrast", action="store_true", help="учесть контраст тёмных фигур")
     parser.add_argument("--preview", type=Path, help="куда сохранить картинку до и после в PNG")
     args = parser.parse_args()
     try:
@@ -81,7 +82,7 @@ def main() -> int:
         after = load_warped_board(args.after, corners, image_size)
         occupancy = OccupancyDetector(
             reference, threshold=args.occupancy_threshold, offset=tuple(args.offset),
-            compensate_lighting=args.compensate_lighting,
+            compensate_lighting=args.compensate_lighting, enhance_dark_contrast=args.enhance_dark_contrast,
         )
         result = detect_changes(
             before, after, occupancy,

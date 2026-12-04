@@ -9,6 +9,7 @@ import numpy as np
 from src.common.squares import ALL_SQUARES, square_to_image_rc
 from src.vision.board_transform import CONFIG_PATH, draw_grid, load_calibration, load_warped_board
 from src.vision.cell_comparison import CellComparator
+from src.vision.dark_contrast import DarkContrast
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,7 @@ class OccupancyDetector:
         threshold: float = 8.0,
         offset: tuple[float, float] = (0.0, 0.0),
         compensate_lighting: bool = False,
+        enhance_dark_contrast: bool = False,
     ) -> None:
         if not 0 < threshold < 255:
             raise ValueError("Порог должен быть больше 0 и меньше 255")
@@ -34,9 +36,13 @@ class OccupancyDetector:
         self.offset = tuple(offset)
         self.compensate_lighting = compensate_lighting
         self._comparator = CellComparator(empty_board, self.offset, compensate_lighting=compensate_lighting)
+        self._dark_contrast = DarkContrast(empty_board, self.offset) if enhance_dark_contrast else None
 
     def analyze(self, board: np.ndarray) -> OccupancyResult:
         scores = self._comparator.compare(board)
+        if self._dark_contrast is not None:
+            for square, score in self._dark_contrast.scores(board).items():
+                scores[square] = max(scores[square], score)
         occupied = {square: score >= self.threshold for square, score in scores.items()}
         confidence = {
             square: 0.5 + 0.5 * min(1.0, abs(score - self.threshold) / self.threshold)
@@ -69,6 +75,7 @@ def main() -> int:
     parser.add_argument("--offset", type=float, nargs=2, default=(0.0, 0.0), metavar=("X", "Y"),
                         help="смещение зоны проверки в долях клетки на выпрямленной доске")
     parser.add_argument("--compensate-lighting", action="store_true", help="учесть изменение освещения")
+    parser.add_argument("--enhance-dark-contrast", action="store_true", help="учесть контраст тёмных фигур")
     parser.add_argument("--preview-dir", type=Path, help="папка для картинок с результатами")
     args = parser.parse_args()
     try:
@@ -76,7 +83,7 @@ def main() -> int:
         reference = load_warped_board(args.empty, corners, image_size)
         detector = OccupancyDetector(
             reference, threshold=args.threshold, offset=tuple(args.offset),
-            compensate_lighting=args.compensate_lighting,
+            compensate_lighting=args.compensate_lighting, enhance_dark_contrast=args.enhance_dark_contrast,
         )
         if args.preview_dir is not None:
             args.preview_dir.mkdir(parents=True, exist_ok=True)

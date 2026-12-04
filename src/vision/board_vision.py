@@ -31,6 +31,7 @@ class BoardVision:
         motion_threshold: float = 4.0,
         obstruction_area: float = 2.75,
         compensate_lighting: bool = False,
+        enhance_dark_contrast: bool = False,
         consensus_seconds: float | None = None,
         consensus_agreement: float = 0.7,
     ) -> None:
@@ -47,7 +48,7 @@ class BoardVision:
         self._image_size = image_size
         self._occupancy = OccupancyDetector(
             empty_board, threshold=occupancy_threshold, offset=offset,
-            compensate_lighting=compensate_lighting,
+            compensate_lighting=compensate_lighting, enhance_dark_contrast=enhance_dark_contrast,
         )
         self._board_size = empty_board.shape[0]
         self._transition_threshold = transition_threshold
