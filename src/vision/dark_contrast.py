@@ -24,7 +24,7 @@ class DarkContrast:
         background = np.percentile(delta[:, self._inner], 80, axis=1)
         shared_shift = np.percentile(background, 60)
         piece_shift = np.percentile(delta[:, self._piece], 80, axis=1)
-        darkening = 1.5 * np.maximum(0, 1.2 * shared_shift - piece_shift)
+        darkening = 1.7 * np.maximum(0, 1.1 * shared_shift - piece_shift)
         return {
             square: float(score)
             for square, score in zip(np.array(ALL_SQUARES)[self._dark], darkening)

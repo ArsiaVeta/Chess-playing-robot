@@ -143,3 +143,27 @@ def test_video_consensus_uses_recorded_frame_clock():
         observation = vision.get_initial_observation(timeout=1)
         assert observation.frame_id == 12
         assert observation.occupied_squares == {"e2"}
+
+
+
+def test_weak_unchanged_cell_keeps_reference_without_hiding_real_move():
+    source = ReplaySource()
+    corners = np.float32([(0, 320), (320, 320), (320, 0), (0, 0)])
+    before = make_board("e2")
+    after = make_board("e4")
+    cv2.circle(before, (20, 60), 11, (161, 161, 161), -1)
+    cv2.circle(after, (20, 60), 11, (152, 152, 152), -1)
+
+    with BoardVision(
+        source, corners, (320, 320), make_board(), occupancy_threshold=9.5,
+        transition_threshold=12, keep_unchanged_below=0.75,
+    ) as vision:
+        source.push(before)
+        initial = vision.get_initial_observation(timeout=1)
+        assert initial.occupied_squares == {"a7", "e2"}
+        vision.confirm_observation(initial)
+        source.push(after)
+        observation = vision.get_observation(timeout=1)
+        assert observation.occupied_squares == {"a7", "e4"}
+        assert observation.changed_squares == {"e2", "e4"}
+        assert observation.confidence["a7"] == 0.5

@@ -1,5 +1,6 @@
 import argparse
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,14 +27,28 @@ def detect_changes(
     transition_threshold: float = 8.0,
     replacement_threshold: float = 20.0,
 ) -> ChangeResult:
-    if not 0 < transition_threshold <= replacement_threshold < 255:
-        raise ValueError("Нужно 0 < порог смены занятости ≤ порог замены фигуры < 255")
-
     before_occupied = occupancy.analyze(before).occupied
     after_occupied = occupancy.analyze(after).occupied
     scores = CellComparator(
         before, occupancy.offset, compensate_lighting=occupancy.compensate_lighting
     ).compare(after)
+    changed = changed_from_scores(
+        scores, before_occupied, after_occupied,
+        transition_threshold=transition_threshold, replacement_threshold=replacement_threshold,
+    )
+    return ChangeResult(changed, scores)
+
+
+def changed_from_scores(
+    scores: Mapping[str, float],
+    before_occupied: Mapping[str, bool],
+    after_occupied: Mapping[str, bool],
+    *,
+    transition_threshold: float,
+    replacement_threshold: float,
+) -> frozenset[str]:
+    if not 0 < transition_threshold <= replacement_threshold < 255:
+        raise ValueError("Нужно 0 < порог смены занятости ≤ порог замены фигуры < 255")
     changed = set()
     for square, score in scores.items():
         was_occupied = before_occupied[square]
@@ -42,7 +57,7 @@ def detect_changes(
             changed.add(square)
         elif was_occupied and is_occupied and score >= replacement_threshold:
             changed.add(square)
-    return ChangeResult(frozenset(changed), scores)
+    return frozenset(changed)
 
 
 def draw_changes(board: np.ndarray, result: ChangeResult) -> np.ndarray:
