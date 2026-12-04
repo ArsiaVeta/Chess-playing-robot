@@ -9,7 +9,7 @@ import pytest
 
 from src.common.squares import square_to_image_rc
 from src.vision.board_vision import BoardVision
-from src.vision.camera import FrameSource
+from src.vision.camera import FrameSource, VideoSource
 from src.vision.live_frames import LiveCameraFrames
 
 
@@ -121,3 +121,25 @@ def test_live_camera_rejects_previous_and_in_progress_reads(monkeypatch):
         for gate in release:
             gate.set()
         source.close()
+
+
+
+def test_video_consensus_uses_recorded_frame_clock():
+    class ReplayVideo(VideoSource):
+        def __init__(self):
+            FrameSource.__init__(self)
+            self.frames_per_second = 20
+            self.frames = iter([make_board("e2")] * 16)
+
+        def _read_image(self):
+            return next(self.frames, None)
+
+        def close(self):
+            FrameSource.close(self)
+
+    source = ReplayVideo()
+    corners = np.float32([(0, 320), (320, 320), (320, 0), (0, 0)])
+    with BoardVision(source, corners, (320, 320), make_board()) as vision:
+        observation = vision.get_initial_observation(timeout=1)
+        assert observation.frame_id == 12
+        assert observation.occupied_squares == {"e2"}

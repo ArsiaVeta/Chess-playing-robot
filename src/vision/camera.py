@@ -1,3 +1,4 @@
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -112,3 +113,5 @@ class VideoSource(_CaptureSource):
         if not path.is_file():
             raise FileNotFoundError(f"Видеофайл не найден: {path}")
         super().__init__(str(path), f"видеофайл: {path}")
+        fps = self._capture.get(cv2.CAP_PROP_FPS)
+        self.frames_per_second = fps if math.isfinite(fps) and fps > 0 else None

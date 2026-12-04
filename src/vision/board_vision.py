@@ -7,8 +7,9 @@ import numpy as np
 
 from src.common.models import BoardObservation
 from src.vision.board_transform import check_corners, load_calibration, load_warped_board, warp_board
-from src.vision.camera import FrameSource
+from src.vision.camera import FrameSource, VideoSource
 from src.vision.changes import detect_changes
+from src.vision.consensus import BoardConsensus
 from src.vision.live_frames import LiveCameraFrames
 from src.vision.occupancy import OccupancyDetector
 from src.vision.stability import StabilityCheck
@@ -30,10 +31,18 @@ class BoardVision:
         motion_threshold: float = 4.0,
         obstruction_area: float = 2.75,
         compensate_lighting: bool = False,
+        consensus_seconds: float | None = None,
+        consensus_agreement: float = 0.7,
     ) -> None:
         if not 0 < transition_threshold <= replacement_threshold < 255:
             raise ValueError("Проверь пороги сравнения кадров")
         self._source = source
+        self._video_fps = source.frames_per_second if isinstance(source, VideoSource) else None
+        if consensus_seconds is None:
+            consensus_seconds = 0.5 if isinstance(source, LiveCameraFrames) or self._video_fps else 0.0
+        if not math.isfinite(consensus_seconds) or consensus_seconds < 0:
+            raise ValueError("Интервал согласия кадров должен быть конечным неотрицательным числом")
+        self._consensus = BoardConsensus(consensus_seconds, consensus_agreement) if consensus_seconds else None
         self._corners = check_corners(corners)
         self._image_size = image_size
         self._occupancy = OccupancyDetector(
@@ -77,6 +86,8 @@ class BoardVision:
         started = monotonic()
         deadline = started + timeout
         self._stability.reset()
+        if self._consensus is not None:
+            self._consensus.reset()
         while monotonic() < deadline:
             if isinstance(self._source, LiveCameraFrames):
                 frame = self._source.read_fresh(started, deadline=deadline)
@@ -84,14 +95,19 @@ class BoardVision:
                 frame = self._source.read()
             if frame is None:
                 raise TimeoutError("Кадры закончились до получения устойчивого наблюдения")
+            sample_time = frame.frame_id / self._video_fps if self._video_fps else monotonic()
             if frame.image.shape[1::-1] != self._image_size:
                 raise ValueError("Размер кадра не совпадает с размером при калибровке")
 
             board = warp_board(frame.image, self._corners, size=self._board_size)
             if not self._stability.accept(board):
+                if self._consensus is not None:
+                    self._consensus.reset()
                 continue
 
             occupancy = self._occupancy.analyze(board)
+            if self._consensus is not None and not self._consensus.accept(sample_time, occupancy.occupied):
+                continue
             changed = frozenset()
             if self._reference is not None:
                 changed = detect_changes(
