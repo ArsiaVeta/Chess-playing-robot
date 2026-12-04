@@ -98,3 +98,13 @@ def load_calibration(path: Path = CONFIG_PATH) -> tuple[np.ndarray, tuple[int, i
         raise ValueError(f"Неожиданный порядок углов в {path}: {data.get('corner_order')}")
     width, height = data["image_size"]
     return check_corners(data["corners"]), (int(width), int(height))
+
+
+def load_warped_board(path: Path, corners: np.ndarray, image_size: tuple[int, int]) -> np.ndarray:
+    data = np.frombuffer(path.read_bytes(), dtype=np.uint8)
+    image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+    if image is None:
+        raise OSError(f"Не удалось прочитать снимок: {path}")
+    if image.shape[1::-1] != image_size:
+        raise ValueError(f"Размер снимка {path} не совпадает с размером при калибровке: {image_size}")
+    return warp_board(image, corners)
