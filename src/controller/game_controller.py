@@ -1,6 +1,6 @@
 """Coordinate an observed human move and a verified robot reply."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
 import math
 from typing import Protocol
@@ -11,7 +11,7 @@ from src.chess_core.game import ChessGame
 from src.chess_core.move_detector import DetectionStatus, MoveDetection, detect_move
 from src.common.models import BoardObservation
 from src.robot.arm import Arm, PlaceReservePiece, RemovePiece
-from src.robot.move_planner import plan_move
+from src.robot.move_planner import MovePlan, plan_move
 
 
 class GameState(Enum):
@@ -56,6 +56,8 @@ class GameController:
         reserve: Mapping[str, chess.Piece] | None = None,
         min_confidence: float = 0.9,
         observation_timeout: float = 10.0,
+        before_robot_move: Callable[[MovePlan], None] | None = None,
+        after_robot_move: Callable[[MovePlan], None] | None = None,
     ):
         if not 0 <= min_confidence <= 1:
             raise ValueError("min_confidence must be between 0 and 1")
@@ -68,6 +70,8 @@ class GameController:
         self.robot_color = robot_color
         self.min_confidence = min_confidence
         self.observation_timeout = observation_timeout
+        self.before_robot_move = before_robot_move
+        self.after_robot_move = after_robot_move
         self.state = GameState.FINISHED if game.outcome else GameState.WAIT_HUMAN
         self.error: str | None = None
         self.last_observation_timeout: str | None = None
@@ -78,6 +82,10 @@ class GameController:
         self._capture_slots = [
             slot for slot in dict.fromkeys(capture_slots) if slot not in self._reserve
         ]
+
+    @property
+    def has_reference(self) -> bool:
+        return self._baseline is not None
 
     def step(self) -> GameState:
         """Poll once, executing at most one robot move. ERROR is latched."""
@@ -132,6 +140,8 @@ class GameController:
             self.game.board, move, capture_slots=self._capture_slots, reserve=self._reserve
         )
         self.state = GameState.EXECUTE_ROBOT
+        if self.before_robot_move is not None:
+            self.before_robot_move(plan)
         for action in plan.actions:
             result = self.arm.execute(action)
             if not result.success:
@@ -142,6 +152,8 @@ class GameController:
                 del self._reserve[action.slot]
         self._pending_move = move
         self.state = GameState.VERIFY_ROBOT
+        if self.after_robot_move is not None:
+            self.after_robot_move(plan)
         self._verify_robot()
 
     def _verify_robot(self) -> None:

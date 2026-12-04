@@ -1,0 +1,84 @@
+import chess
+import cv2
+import numpy as np
+import pytest
+
+from src.chess_core.game import ChessGame
+from src.common.squares import square_to_image_rc
+from src.controller.camera_demo import ManualRobotTurn, build_parser
+from src.controller.game_controller import GameController, GameState
+from src.robot.mock_arm import MockArm
+from src.vision.board_vision import BoardVision
+from src.vision.camera import FrameSource
+
+
+def image(pieces):
+    board = np.full((320, 320, 3), 145, dtype=np.uint8)
+    for square, piece in pieces.items():
+        row, col = square_to_image_rc(chess.square_name(square))
+        value = 240 if piece.color else 30
+        cv2.circle(board, (col * 40 + 20, row * 40 + 20), 11, (value,) * 3, -1)
+    return board
+
+
+class PhysicalBoard(FrameSource):
+    def __init__(self, board):
+        super().__init__()
+        self.pieces = board.piece_map()
+        self.available = True
+
+    def _read_image(self):
+        return image(self.pieces) if self.available else None
+
+
+class CaptureEngine:
+    def __init__(self):
+        self.calls = 0
+
+    def choose_move(self, board):
+        self.calls += 1
+        return chess.Move.from_uci("c5d4")
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_real_vision_manual_capture_and_retry(retry):
+    game = ChessGame("4k3/8/8/2p5/8/8/3P4/4K3 w - - 0 1")
+    arm = MockArm(game.board)
+    source = PhysicalBoard(game.board)
+    engine = CaptureEngine()
+    prompts = []
+
+    def move_real_pieces(message):
+        # Enter must happen before the observer sees the robot's new position.
+        assert len(game.history) == 1
+        assert source.pieces != arm.pieces
+        prompts.append(message)
+        source.pieces = dict(arm.pieces)
+        source.available = not retry
+
+    manual = ManualRobotTurn(game, arm, prompt=move_real_pieces, output=lambda text: None)
+    corners = np.float32([(0, 320), (320, 320), (320, 0), (0, 0)])
+    with BoardVision(source, corners, (320, 320), image({})) as vision:
+        controller = GameController(
+            game, vision, engine, arm, min_confidence=0.5,
+            capture_slots=("taken",),
+            before_robot_move=manual.before, after_robot_move=manual.after,
+        )
+        assert controller.step() is GameState.WAIT_HUMAN
+        source.pieces[chess.D4] = source.pieces.pop(chess.D2)
+        assert controller.step() is (GameState.VERIFY_ROBOT if retry else GameState.WAIT_HUMAN)
+        if retry:
+            assert len(game.history) == 1
+            assert controller.step() is GameState.VERIFY_ROBOT
+            source.available = True
+            assert controller.step() is GameState.WAIT_HUMAN
+        assert [move.uci() for move in game.history] == ["d2d4", "c5d4"]
+        assert game.board.piece_map() == arm.pieces == source.pieces
+        assert arm.captured == {"taken": chess.Piece.from_symbol("P")}
+        assert len(prompts) == engine.calls == 1
+        assert len(arm.log) == 2
+
+
+def test_cli_accepts_experimental_confidence():
+    args = build_parser().parse_args(["--empty", "empty.png", "--min-confidence", "0.5"])
+    assert args.min_confidence == 0.5
