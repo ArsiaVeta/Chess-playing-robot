@@ -1,0 +1,20 @@
+[scara]
+port = "COM3"
+baudrate = 9600
+timeout = 60.0
+boot_delay = 2.0
+link1 = 153.0
+link2 = 161.0
+square_size = 35.0
+axis_to_rank8 = 35.0
+travel_z = 0.0
+grip_z = -83.0
+release_z = -80.0
+speed = 20.0
+
+# Starting geometry from the reference project. Calibrate board position and
+# heights on the assembled arm. SG90 angles 35/85 and screw lead 2 mm are
+# configured on Arduino in config.h, not sent as servo-angle commands.
+# Add measured slot coordinates in mm before using captures or promotions.
+# [slots]
+# capture-1 = [-177.5, 105.0]
