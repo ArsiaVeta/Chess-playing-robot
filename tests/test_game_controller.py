@@ -250,3 +250,45 @@ def test_final_recorded_human_move_can_be_confirmed_without_robot_reply():
     assert vision.confirmed[1:] == accepted
     assert not engine.positions
     assert not arm.log
+
+
+def test_automatic_polling_waits_for_physical_start_and_reply():
+    game = ChessGame()
+    arm = MockArm(game.board)
+    engine = ScriptedEngine("e7e5")
+    physical = MockArm(game.board)
+    vision = FakeVision(physical)
+    controller = GameController(game, vision, engine, arm, wait_for_expected_position=True)
+
+    piece = physical.pieces.pop(chess.E2)
+    assert controller.step() is GameState.WAIT_HUMAN
+    assert not controller.has_reference
+    assert not vision.confirmed
+    physical.pieces[chess.E2] = piece
+    assert controller.step() is GameState.WAIT_HUMAN
+    assert controller.step() is GameState.WAIT_HUMAN
+    assert controller.last_detection.status is DetectionStatus.NO_MOVE
+    assert not game.history
+
+    physical.pieces[chess.E4] = physical.pieces.pop(chess.E2)
+    arm.pieces = dict(physical.pieces)
+    assert controller.step() is GameState.VERIFY_ROBOT
+    assert controller.step() is GameState.VERIFY_ROBOT
+    assert [move.uci() for move in game.history] == ["e2e4"]
+    assert len(arm.log) == len(engine.positions) == 1
+    assert len(vision.confirmed) == 2
+
+    physical.pieces[chess.E6] = physical.pieces.pop(chess.E7)
+    assert controller.step() is GameState.VERIFY_ROBOT
+    physical.pieces[chess.E5] = physical.pieces.pop(chess.E6)
+    vision.report_changes = False
+    assert controller.step() is GameState.VERIFY_ROBOT
+    assert len(vision.confirmed) == 2
+
+    vision.report_changes = True
+    assert controller.step() is GameState.WAIT_HUMAN
+    assert controller.step() is GameState.WAIT_HUMAN
+    assert controller.last_detection.status is DetectionStatus.NO_MOVE
+    assert [move.uci() for move in game.history] == ["e2e4", "e7e5"]
+    assert len(arm.log) == len(engine.positions) == 1
+    assert len(vision.confirmed) == 3
