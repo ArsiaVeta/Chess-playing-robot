@@ -7,6 +7,7 @@ from weakref import ReferenceType, ref
 import numpy as np
 
 from src.common.models import BoardObservation
+from src.vision.board_alignment import BoardAligner
 from src.vision.board_transform import check_corners, load_calibration, load_warped_board, warp_board
 from src.vision.camera import FrameSource, VideoSource
 from src.vision.cell_comparison import CellComparator
@@ -44,6 +45,7 @@ class BoardVision:
         consensus_seconds: float | None = None,
         consensus_agreement: float = 0.7,
         keep_unchanged_below: float | None = None,
+        align_frames: bool = False,
     ) -> None:
         if not 0 < transition_threshold <= replacement_threshold < 255:
             raise ValueError("Проверь пороги сравнения кадров")
@@ -64,6 +66,7 @@ class BoardVision:
             compensate_lighting=compensate_lighting, enhance_dark_contrast=enhance_dark_contrast,
         )
         self._board_size = empty_board.shape[0]
+        self._aligner = BoardAligner(empty_board) if align_frames else None
         self._transition_threshold = transition_threshold
         self._replacement_threshold = replacement_threshold
         self._stability = StabilityCheck(
@@ -114,6 +117,8 @@ class BoardVision:
                 raise ValueError("Размер кадра не совпадает с размером при калибровке")
 
             board = warp_board(frame.image, self._corners, size=self._board_size)
+            if self._aligner is not None:
+                board = self._aligner.align(board)
             if not self._stability.accept(board):
                 if self._consensus is not None:
                     self._consensus.reset()
