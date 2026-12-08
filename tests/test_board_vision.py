@@ -167,3 +167,59 @@ def test_weak_unchanged_cell_keeps_reference_without_hiding_real_move():
         assert observation.occupied_squares == {"a7", "e4"}
         assert observation.changed_squares == {"e2", "e4"}
         assert observation.confidence["a7"] == 0.5
+
+
+def test_comparison_scores_follow_confirmed_frame(sequence):
+    source, vision = sequence
+    source.push(make_board("e2"))
+    initial = vision.get_initial_observation(timeout=1)
+    with pytest.raises(ValueError, match="нет сравнения"):
+        vision.comparison_scores(initial)
+    vision.confirm_observation(initial)
+
+    source.push(make_board("e4"), make_board("d4"))
+    first = vision.get_observation(timeout=1)
+    later = vision.get_observation(timeout=1)
+    scores = vision.comparison_scores(first)
+    assert {square for square, score in scores.items() if score >= 8} == {"e2", "e4"}
+    scores["e2"] = 0
+    assert vision.comparison_scores(first)["e2"] >= 8
+    with pytest.raises(ValueError, match="нет сравнения"):
+        vision.comparison_scores(replace(later))
+
+    vision.confirm_observation(first)
+    with pytest.raises(ValueError, match="нет сравнения"):
+        vision.comparison_scores(later)
+
+    source.push(make_board("d4"))
+    after = vision.get_observation(timeout=1)
+    assert {
+        square for square, score in vision.comparison_scores(after).items() if score >= 8
+    } == {"e4", "d4"}
+
+
+def test_initial_position_selects_occupancy_zone_for_later_frames():
+    def shifted_piece(square):
+        image = make_board()
+        row, col = square_to_image_rc(square)
+        cv2.circle(image, (col * 40 + 33, row * 40 + 20), 11, (240, 240, 240), -1)
+        return image
+
+    source = ReplaySource()
+    corners = np.float32([(0, 320), (320, 320), (320, 0), (0, 0)])
+    with BoardVision(
+        source, corners, (320, 320), make_board(), calibrate_occupancy_from=frozenset({"e2"}),
+    ) as vision:
+        source.push(make_board())
+        with pytest.raises(TimeoutError):
+            vision.get_initial_observation(timeout=1)
+
+        source.push(shifted_piece("e2"))
+        initial = vision.get_initial_observation(timeout=1)
+        assert initial.occupied_squares == {"e2"}
+        vision.confirm_observation(initial)
+
+        source.push(shifted_piece("e4"))
+        after = vision.get_observation(timeout=1)
+        assert after.occupied_squares == {"e4"}
+        assert after.changed_squares == {"e2", "e4"}

@@ -35,3 +35,16 @@ def test_exposure_change_can_settle_but_large_stationary_cover_cannot():
     occluded = darker.copy()
     cv2.rectangle(occluded, (0, 65), (140, 180), (25, 30, 200), -1)
     assert not any(gate.accept(occluded) for _ in range(5))
+
+
+def test_bright_frame_keeps_a_real_piece_and_ignores_board_glare():
+    empty = make_board()
+    current = (empty.astype(np.int16) + 10).clip(0, 255).astype(np.uint8)
+    current[120:160, 80:120] = np.clip(
+        current[120:160, 80:120].astype(np.int16) + 5, 0, 255
+    ).astype(np.uint8)
+    cv2.circle(current, (180, 180), 12, (240, 240, 240), -1)
+    occupancy = OccupancyDetector(empty, threshold=9.5, compensate_lighting=True, enhance_dark_contrast=True)
+
+    result = occupancy.analyze(current)
+    assert {square for square, occupied in result.occupied.items() if occupied} == {"e4"}

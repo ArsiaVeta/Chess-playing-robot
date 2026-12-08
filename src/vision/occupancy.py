@@ -1,6 +1,7 @@
 import argparse
 import sys
 from dataclasses import dataclass
+from itertools import product
 from pathlib import Path
 
 import cv2
@@ -10,6 +11,7 @@ from src.common.squares import ALL_SQUARES, square_to_image_rc
 from src.vision.board_transform import CONFIG_PATH, draw_grid, load_calibration, load_warped_board
 from src.vision.cell_comparison import CellComparator
 from src.vision.dark_contrast import DarkContrast
+from src.vision.lighting import OccupancyLighting
 
 
 @dataclass(frozen=True)
@@ -37,12 +39,47 @@ class OccupancyDetector:
         self.compensate_lighting = compensate_lighting
         self._comparator = CellComparator(empty_board, self.offset, compensate_lighting=compensate_lighting)
         self._dark_contrast = DarkContrast(empty_board, self.offset) if enhance_dark_contrast else None
+        self._lighting = OccupancyLighting(empty_board, self.offset) if compensate_lighting else None
+
+    def fit_to_position(
+        self, empty_board: np.ndarray, board: np.ndarray, expected: frozenset[str]
+    ) -> tuple["OccupancyDetector", OccupancyResult] | None:
+        if not expected or not expected < set(ALL_SQUARES):
+            raise ValueError("Для подбора зоны нужны занятые и свободные клетки доски")
+        axes = (0.0, -0.1, 0.1, -0.2, 0.2)
+        offsets = dict.fromkeys((self.offset, *product(axes, repeat=2)))
+        best_quality = 0.0
+        best_match = None
+        for offset in offsets:
+            detector = self if offset == self.offset else OccupancyDetector(
+                empty_board, threshold=self.threshold, offset=offset,
+                compensate_lighting=self.compensate_lighting,
+                enhance_dark_contrast=self._dark_contrast is not None,
+            )
+            result = detector.analyze(board)
+            occupied = [score for square, score in result.scores.items() if square in expected]
+            vacant = [score for square, score in result.scores.items() if square not in expected]
+            margin = min(min(occupied) - self.threshold, self.threshold - max(vacant))
+            if margin <= 0:
+                continue
+            separation = np.percentile(occupied, 25) - np.percentile(vacant, 75)
+            quality = min(margin, 1.0) * separation
+            if quality > best_quality:
+                best_quality = quality
+                best_match = detector, result
+        return best_match
 
     def analyze(self, board: np.ndarray) -> OccupancyResult:
         scores = self._comparator.compare(board)
-        if self._dark_contrast is not None:
-            for square, score in self._dark_contrast.scores(board).items():
-                scores[square] = max(scores[square], score)
+        dark = self._dark_contrast.scores(board) if self._dark_contrast is not None else {}
+        weight, corrected = self._lighting.evidence(board) if self._lighting is not None else (0.0, {})
+        for square, local in scores.items():
+            dark_score = dark.get(square, 0.0)
+            score = max(local, dark_score)
+            if weight:
+                confirmed = (max(local, 0.6 * dark_score) + 0.8 * corrected[square]) / 2
+                score = (1 - weight) * score + weight * confirmed
+            scores[square] = score
         occupied = {square: score >= self.threshold for square, score in scores.items()}
         confidence = {
             square: 0.5 + 0.5 * min(1.0, abs(score - self.threshold) / self.threshold)

@@ -7,6 +7,7 @@ from weakref import ReferenceType, ref
 import numpy as np
 
 from src.common.models import BoardObservation
+from src.common.squares import ALL_SQUARES_SET
 from src.vision.board_alignment import BoardAligner
 from src.vision.board_transform import check_corners, load_calibration, load_warped_board, warp_board
 from src.vision.camera import FrameSource, VideoSource
@@ -23,6 +24,15 @@ class _ConfirmedBoard:
     observation: BoardObservation
     image: np.ndarray
     comparator: CellComparator
+
+
+@dataclass(frozen=True)
+class _PendingBoard:
+    observation: ReferenceType[BoardObservation]
+    image: np.ndarray
+    scores: dict[str, float] | None
+    reference_frame_id: int | None
+    detector: OccupancyDetector
 
 
 class BoardVision:
@@ -46,6 +56,7 @@ class BoardVision:
         consensus_agreement: float = 0.7,
         keep_unchanged_below: float | None = None,
         align_frames: bool = False,
+        calibrate_occupancy_from: frozenset[str] | None = None,
     ) -> None:
         if not 0 < transition_threshold <= replacement_threshold < 255:
             raise ValueError("Проверь пороги сравнения кадров")
@@ -65,6 +76,10 @@ class BoardVision:
             empty_board, threshold=occupancy_threshold, offset=offset,
             compensate_lighting=compensate_lighting, enhance_dark_contrast=enhance_dark_contrast,
         )
+        self._expected_start = None if calibrate_occupancy_from is None else frozenset(calibrate_occupancy_from)
+        if self._expected_start is not None and not (self._expected_start and self._expected_start < ALL_SQUARES_SET):
+            raise ValueError("Для подбора зоны нужны занятые и свободные клетки доски")
+        self._empty_board = empty_board
         self._board_size = empty_board.shape[0]
         self._aligner = BoardAligner(empty_board) if align_frames else None
         self._transition_threshold = transition_threshold
@@ -74,7 +89,7 @@ class BoardVision:
             obstruction_area=obstruction_area, compensate_lighting=compensate_lighting,
         )
         self._reference: _ConfirmedBoard | None = None
-        self._pending: dict[int, tuple[ReferenceType[BoardObservation], np.ndarray]] = {}
+        self._pending: dict[int, _PendingBoard] = {}
         self._closed = False
 
     @classmethod
@@ -100,6 +115,8 @@ class BoardVision:
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("Тайм-аут должен быть положительным числом")
 
+        expected_start = self._expected_start if self._reference is None else None
+        detector = self._occupancy if expected_start is None else None
         started = monotonic()
         deadline = started + timeout
         self._stability.reset()
@@ -122,10 +139,25 @@ class BoardVision:
             if not self._stability.accept(board):
                 if self._consensus is not None:
                     self._consensus.reset()
+                if expected_start is not None:
+                    detector = None
                 continue
 
-            occupancy = self._occupancy.analyze(board)
+            if detector is None:
+                match = self._occupancy.fit_to_position(self._empty_board, board, expected_start)
+                if match is None:
+                    continue
+                detector, occupancy = match
+            else:
+                occupancy = detector.analyze(board)
             occupied = occupancy.occupied
+            if expected_start is not None and any(
+                value != (square in expected_start) for square, value in occupied.items()
+            ):
+                detector = None
+                if self._consensus is not None:
+                    self._consensus.reset()
+                continue
             confidence = occupancy.confidence
             scores = None
             if self._reference is not None and self._keep_unchanged_below is not None:
@@ -157,25 +189,42 @@ class BoardVision:
                 occupied=occupied, confidence=confidence, stable=True,
                 changed_squares=changed, frame_id=frame.frame_id, timestamp=frame.timestamp,
             )
-            self._pending = {key: pair for key, pair in self._pending.items() if pair[0]() is not None}
-            self._pending[observation.frame_id] = ref(observation), board
+            reference_id = self._reference.observation.frame_id if self._reference is not None else None
+            self._pending = {
+                key: pending for key, pending in self._pending.items() if pending.observation() is not None
+            }
+            self._pending[observation.frame_id] = _PendingBoard(
+                ref(observation), board, scores, reference_id, detector
+            )
             return observation
 
         raise TimeoutError("Не удалось получить устойчивый кадр вовремя")
+
+    def comparison_scores(self, observation: BoardObservation) -> dict[str, float]:
+        candidate = self._pending.get(observation.frame_id)
+        if (
+            candidate is None
+            or candidate.observation() is not observation
+            or candidate.scores is None
+            or self._reference is None
+            or candidate.reference_frame_id != self._reference.observation.frame_id
+        ):
+            raise ValueError("Для наблюдения нет сравнения с текущим подтверждённым кадром")
+        return candidate.scores.copy()
 
     def confirm_observation(self, observation: BoardObservation) -> None:
         if self._closed:
             raise RuntimeError("Источник наблюдений закрыт")
         candidate = self._pending.get(observation.frame_id)
-        if candidate is None or candidate[0]() is not observation:
+        if candidate is None or candidate.observation() is not observation:
             raise ValueError("Наблюдение не было выдано этим источником или уже устарело")
 
-        remaining = {key: pair for key, pair in self._pending.items() if key > observation.frame_id}
-        image = candidate[1]
-        comparator = CellComparator(
-            image, self._occupancy.offset, compensate_lighting=self._occupancy.compensate_lighting
-        )
+        remaining = {key: pending for key, pending in self._pending.items() if key > observation.frame_id}
+        image = candidate.image
+        detector = candidate.detector
+        comparator = CellComparator(image, detector.offset, compensate_lighting=detector.compensate_lighting)
         self._reference = _ConfirmedBoard(observation, image, comparator)
+        self._occupancy = detector
         self._pending = remaining
 
     def close(self) -> None:

@@ -44,6 +44,17 @@ class StabilityCheck:
         self._anchor: np.ndarray | None = None
         self._count = 0
 
+    def _has_obstruction(self, foreground: np.ndarray, labels: np.ndarray, components: np.ndarray) -> bool:
+        large = components[:, cv2.CC_STAT_AREA] >= self._obstruction_pixels
+        large[0] = False
+        if not np.any(large):
+            return False
+
+        padded = np.pad(foreground, 1)
+        radius = cv2.distanceTransform(padded, cv2.DIST_L2, 5)[1:-1, 1:-1]
+        solid_core = radius >= 0.48 * _PIXELS_PER_CELL
+        return bool(np.any(large[labels] & solid_core))
+
     def accept(self, board: np.ndarray) -> bool:
         sample = _sample(board)
         if self._lighting is not None:
@@ -51,8 +62,8 @@ class StabilityCheck:
         foreground_difference = cv2.absdiff(sample, self._empty).mean(axis=2)
         foreground = np.uint8(foreground_difference >= 30)
         foreground = cv2.morphologyEx(foreground, cv2.MORPH_OPEN, _OPEN_KERNEL)
-        _, _, components, _ = cv2.connectedComponentsWithStats(foreground)
-        if np.any(components[1:, cv2.CC_STAT_AREA] >= self._obstruction_pixels):
+        _, labels, components, _ = cv2.connectedComponentsWithStats(foreground)
+        if self._has_obstruction(foreground, labels, components):
             self.reset()
             return False
 
