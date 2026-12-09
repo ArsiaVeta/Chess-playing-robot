@@ -56,8 +56,11 @@ class GameController:
         reserve: Mapping[str, chess.Piece] | None = None,
         min_confidence: float = 0.9,
         observation_timeout: float = 10.0,
+        wait_for_expected_position: bool = False,
+        wait_for_robot_position: bool | None = None,
         before_robot_move: Callable[[MovePlan], None] | None = None,
         after_robot_move: Callable[[MovePlan], None] | None = None,
+        human_move_detector: Callable[[chess.Board, BoardObservation, BoardObservation], MoveDetection] | None = None,
     ):
         if not 0 <= min_confidence <= 1:
             raise ValueError("min_confidence must be between 0 and 1")
@@ -70,8 +73,13 @@ class GameController:
         self.robot_color = robot_color
         self.min_confidence = min_confidence
         self.observation_timeout = observation_timeout
+        self._wait_for_expected_position = wait_for_expected_position
+        self._wait_for_robot_position = (
+            wait_for_expected_position if wait_for_robot_position is None else wait_for_robot_position
+        )
         self.before_robot_move = before_robot_move
         self.after_robot_move = after_robot_move
+        self._human_move_detector = human_move_detector
         self.state = GameState.FINISHED if game.outcome else GameState.WAIT_HUMAN
         self.error: str | None = None
         self.last_observation_timeout: str | None = None
@@ -87,22 +95,22 @@ class GameController:
     def has_reference(self) -> bool:
         return self._baseline is not None
 
-    def step(self) -> GameState:
-        """Poll once, executing at most one robot move. ERROR is latched."""
+    def step(self, *, execute_robot: bool = True) -> GameState:
+        """Poll once. Disabling execution still allows verification of a pending reply."""
         if self.state in (GameState.ERROR, GameState.FINISHED):
             return self.state
         if self.game.outcome is not None and self._pending_move is None:
             self.state = GameState.FINISHED
             return self.state
         try:
-            self._step()
+            self._step(execute_robot=execute_robot)
         except Exception as exc:
             stage = self.state
             self.error = f"{stage.value}: {type(exc).__name__}: {exc}"
             self.state = GameState.ERROR
         return self.state
 
-    def _step(self) -> None:
+    def _step(self, *, execute_robot: bool) -> None:
         if self._pending_move is not None:
             self._verify_robot()
             return
@@ -110,7 +118,10 @@ class GameController:
             observation = self._read_observation(initial=True)
             if observation is None or not self._reliable(observation):
                 return
-            self._check_position(self.game.board, observation)
+            if not self._matches_position(
+                self.game.board, observation, wait=self._wait_for_expected_position
+            ):
+                return
             self._confirm_observation(observation)
         elif self.game.turn != self.robot_color:
             self.state = GameState.VERIFY_HUMAN
@@ -118,10 +129,13 @@ class GameController:
             if observation is None:
                 self.state = GameState.WAIT_HUMAN
                 return
-            detection = detect_move(
-                self.game.board, self._baseline, observation, self.min_confidence,
-                require_changes=True,
-            )
+            if self._human_move_detector is None:
+                detection = detect_move(
+                    self.game.board, self._baseline, observation, self.min_confidence,
+                    require_changes=True,
+                )
+            else:
+                detection = self._human_move_detector(self.game.board, self._baseline, observation)
             self.last_detection = detection
             if detection.status is not DetectionStatus.FOUND or detection.move is None:
                 self.state = GameState.WAIT_HUMAN
@@ -131,7 +145,10 @@ class GameController:
         if self.game.outcome is not None:
             self.state = GameState.FINISHED
         elif self.game.turn == self.robot_color:
-            self._execute_robot()
+            if execute_robot:
+                self._execute_robot()
+            else:
+                self.state = GameState.THINKING
 
     def _execute_robot(self) -> None:
         self.state = GameState.THINKING
@@ -164,13 +181,16 @@ class GameController:
         assert move is not None
         expected = self.game.board.copy(stack=False)
         expected.push(move)
-        self._check_position(expected, observation)
+        if not self._matches_position(expected, observation, wait=self._wait_for_robot_position):
+            return
         changed = {
             chess.square_name(square) for square in chess.SQUARES
             if self.game.board.piece_at(square) != expected.piece_at(square)
         }
         if not changed.issubset(observation.changed_squares):
-            raise ValueError("Observed changes do not match the robot move")
+            if not self._wait_for_robot_position:
+                raise ValueError("Observed changes do not match the robot move")
+            return
         self._confirm_observation(observation)
         self.game.push(move)
         self._pending_move = None
@@ -195,7 +215,9 @@ class GameController:
         )
 
     @staticmethod
-    def _check_position(board: chess.Board, observation: BoardObservation) -> None:
+    def _matches_position(board: chess.Board, observation: BoardObservation, *, wait: bool) -> bool:
         occupied = {chess.square_name(square) for square in board.piece_map()}
-        if occupied != observation.occupied_squares:
+        matches = occupied == observation.occupied_squares
+        if not matches and not wait:
             raise ValueError("Observed position does not match the expected position")
+        return matches

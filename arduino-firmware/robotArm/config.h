@@ -19,7 +19,7 @@
 #define SCARA true  
 #define L1 153.0  // shank1 length
 #define L2 161.0  // shank2 length + gripperoffset
-#define LEAD 2.0
+#define LEAD 8.0
 #define GRIPPERFLOATHEIGHT 0.0  // mm, was 20.0
 
 //INITIAL INTERPOLATION SETTINGS
@@ -102,7 +102,7 @@
 #define BYJ_REV_STEPS 4096.0 // the number of steps in one revolution of the motor (28BYJ-48)
 #define BYJ_STEPS_PER_DEGREE (BYJ_REV_STEPS / 360.0)
 //SERVO GRIPPER SETTINGS
-#define SERVO_GRIP_DEGREE 35.0
+#define SERVO_GRIP_DEGREE 65.0
 #define SERVO_UNGRIP_DEGREE 85.0
 
 //COMMAND QUEUE SETTINGS

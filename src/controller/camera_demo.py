@@ -12,6 +12,7 @@ import cv2
 
 from src.chess_core.engine import EngineConfig, StockfishEngine
 from src.chess_core.game import ChessGame
+from src.chess_core.move_detector import detect_move_from_comparison
 from src.controller.game_controller import GameController, GameState
 from src.robot.arm import MovePiece, PlaceReservePiece, RemovePiece
 from src.robot.mock_arm import MockArm
@@ -73,19 +74,15 @@ class RecordedRobotTurn(ManualRobotTurn):
 
 
 def run_session(controller, *, prompt=input, output=print, video: VideoSource | None = None) -> int:
+    if video is None:
+        return run_live_session(controller, output=output)
+
     while controller.state not in (GameState.ERROR, GameState.FINISHED):
-        if video is not None:
-            message = "Enter — проверить начальную позицию, q — выход: "
-            if controller.state is GameState.VERIFY_ROBOT:
-                message = "Enter — повторить проверку записанного ответа, q — выход: "
-            elif controller.has_reference:
-                message = "Enter — продолжить чтение записи, q — выход: "
-        elif controller.state is GameState.VERIFY_ROBOT:
-            message = "Уберите руки. Enter — повторить проверку хода робота, q — выход: "
-        elif not controller.has_reference:
-            message = "Расставьте начальную позицию и уберите руки. Enter — начать, q — выход: "
-        else:
-            message = "Сделайте ход и уберите руки. Enter — получить кадр, q — выход: "
+        message = "Enter — проверить начальную позицию, q — выход: "
+        if controller.state is GameState.VERIFY_ROBOT:
+            message = "Enter — повторить проверку записанного ответа, q — выход: "
+        elif controller.has_reference:
+            message = "Enter — продолжить чтение записи, q — выход: "
         if prompt(message).strip().lower() == "q":
             return 0
         controller.step()
@@ -98,17 +95,16 @@ def run_session(controller, *, prompt=input, output=print, video: VideoSource | 
             output(f"{detection.status.value}: {detection.reason}")
             if detection.candidates:
                 output("Кандидаты: " + ", ".join(move.uci() for move in detection.candidates))
-        if video is not None:
-            if (
-                controller.state in (GameState.WAIT_HUMAN, GameState.FINISHED)
-                and controller.game.history
-                and controller.game.turn != controller.robot_color
-            ):
-                output("Подтверждённые ходы: " + " ".join(move.uci() for move in controller.game.history))
-                return 0
-            if video.exhausted and controller.state is not GameState.ERROR:
-                output("Видео закончилось до подтверждения ответа робота.")
-                return 1
+        if (
+            controller.state in (GameState.WAIT_HUMAN, GameState.FINISHED)
+            and controller.game.history
+            and controller.game.turn != controller.robot_color
+        ):
+            output("Подтверждённые ходы: " + " ".join(move.uci() for move in controller.game.history))
+            return 0
+        if video.exhausted and controller.state is not GameState.ERROR:
+            output("Видео закончилось до подтверждения ответа робота.")
+            return 1
     if controller.state is GameState.ERROR:
         output(f"Ошибка: {controller.error}")
         return 1
@@ -116,11 +112,61 @@ def run_session(controller, *, prompt=input, output=print, video: VideoSource | 
     return 0
 
 
+def run_live_session(controller: GameController, *, output=print) -> int:
+    output("Ctrl+C — остановить демо.")
+    last_message = None
+    history_size = len(controller.game.history)
+    while controller.state not in (GameState.ERROR, GameState.FINISHED):
+        if not controller.has_reference:
+            message = "Ожидаю начальную расстановку. Расставьте фигуры и уберите руки."
+        elif controller.state is GameState.VERIFY_ROBOT:
+            message = "Ожидаю подтверждение ответа робота по камере."
+        else:
+            message = "Ожидаю ход человека. Сделайте ход и уберите руки."
+        if message != last_message:
+            output(message)
+            last_message = message
+
+        controller.step()
+        history = controller.game.history
+        for move in history[history_size:]:
+            output(f"Подтверждён ход {move.uci()}.")
+        history_size = len(history)
+
+    if controller.state is GameState.ERROR:
+        output(f"Ошибка: {controller.error}")
+        return 1
+    output(f"Партия завершена: {controller.game.outcome.result()}")
+    return 0
+
+
+def run_experimental_replay(controller: GameController, video: VideoSource, *, output=print) -> int:
+    history_size = len(controller.game.history)
+    reply_end = history_size + (1 if controller.game.turn == controller.robot_color else 2)
+    replay_end = reply_end + 1
+    while True:
+        state = controller.step(execute_robot=len(controller.game.history) < reply_end)
+        if state is GameState.ERROR:
+            output(f"Ошибка: {controller.error}")
+            return 1
+        if len(controller.game.history) == replay_end:
+            output("Подтверждённые ходы: " + " ".join(move.uci() for move in controller.game.history))
+            return 0
+        if video.exhausted or state is GameState.FINISHED:
+            stage = "ответ робота" if len(controller.game.history) < reply_end else "следующий ход человека"
+            output(f"Запись закончилась. Не подтверждён {stage}.")
+            return 1
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     input_source = parser.add_mutually_exclusive_group()
     input_source.add_argument("--camera", type=int, default=0)
     input_source.add_argument("--video", type=Path, help="Запись одного хода и ответа робота")
+    parser.add_argument(
+        "--experimental-vision", action="store_true",
+        help="Без пауз проверить запись с пробным детектором, включая ход человека после ответа робота",
+    )
     parser.add_argument("--calibration", type=Path, default=CONFIG_PATH)
     empty_source = parser.add_mutually_exclusive_group(required=True)
     empty_source.add_argument("--empty", type=Path, help="Снимок пустой доски")
@@ -128,7 +174,10 @@ def build_parser():
     parser.add_argument("--empty-calibration", type=Path, help="Калибровка эталона при другом ракурсе")
     parser.add_argument("--empty-at", type=float, help="Время кадра пустой доски в секундах, по умолчанию 0")
     parser.add_argument("--recorded-reply", help="Ход робота, показанный на записи, в нотации UCI")
-    parser.add_argument("--reply-at", type=float, help="Время в секундах, когда записанный ответ уже выполнен")
+    parser.add_argument(
+        "--reply-at", type=float,
+        help="Отметка готового ответа. В пробном режиме без неё видео читается последовательно.",
+    )
     parser.add_argument("--engine-config", type=Path, default=Path("config/engine.local.toml"))
     parser.add_argument("--vision-config", type=Path, help="TOML с таблицей [vision] параметров BoardVision")
     parser.add_argument("--min-confidence", type=float, default=0.9)
@@ -165,8 +214,12 @@ def vision_from_inputs(source, args, options):
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.video is not None and (args.recorded_reply is None or args.reply_at is None):
-        parser.error("--video требует --recorded-reply и --reply-at")
+    if args.experimental_vision and args.video is None:
+        parser.error("--experimental-vision используется с --video")
+    if args.video is not None and args.recorded_reply is None:
+        parser.error("--video требует --recorded-reply")
+    if args.video is not None and not args.experimental_vision and args.reply_at is None:
+        parser.error("--video без --experimental-vision требует --reply-at")
     if args.video is None and (args.recorded_reply is not None or args.reply_at is not None):
         parser.error("--recorded-reply и --reply-at используются с --video")
     if args.empty_at is not None and args.empty_video is None:
@@ -187,6 +240,13 @@ def main(argv=None) -> int:
         if args.vision_config is not None:
             with args.vision_config.open("rb") as file:
                 options = tomllib.load(file)["vision"]
+        if args.experimental_vision:
+            options.setdefault("align_frames", True)
+            options.setdefault("transition_threshold", 10.0)
+            options.setdefault("replacement_threshold", 25.0)
+            options["calibrate_occupancy_from"] = frozenset(
+                chess.square_name(square) for square in game.board.piece_map()
+            )
         with ExitStack() as stack:
             if args.arm == "mock":
                 arm = MockArm(game.board)
@@ -212,24 +272,47 @@ def main(argv=None) -> int:
                 source = stack.enter_context(LiveCameraFrames(args.camera))
                 video = None
                 manual = ManualRobotTurn(game, arm)
+                after_robot_move = None
             else:
                 engine = RecordedReply(args.recorded_reply)
                 video = stack.enter_context(VideoSource(args.video))
                 source = video
-                manual = RecordedRobotTurn(game, arm, video, args.reply_at)
+                if args.reply_at is None:
+                    manual = ManualRobotTurn(game, arm, output=lambda _: None)
+                    after_robot_move = None
+                elif args.experimental_vision:
+                    manual = RecordedRobotTurn(
+                        game, arm, video, args.reply_at, prompt=lambda _: "", output=lambda _: None
+                    )
+                    after_robot_move = manual.after
+                else:
+                    manual = RecordedRobotTurn(game, arm, video, args.reply_at)
+                    after_robot_move = manual.after
                 print(f"Прогон записи: ответ {engine.move.uci()} задан заранее.")
             vision = vision_from_inputs(source, args, options)
             stack.callback(vision.close)
+            def detect_recorded_move(board, _before, observation):
+                return detect_move_from_comparison(
+                    board, observation, vision.comparison_scores(observation),
+                    transition_threshold=options["transition_threshold"],
+                    replacement_threshold=options["replacement_threshold"],
+                )
+
             controller = GameController(
                 game, vision, engine, arm,
                 robot_color=args.robot_color == "white",
                 capture_slots=slots,
                 min_confidence=args.min_confidence,
                 observation_timeout=args.observation_timeout,
+                wait_for_expected_position=video is None or args.experimental_vision,
+                wait_for_robot_position=False if args.arm == "scara" else None,
                 before_robot_move=prepare_real_move if args.arm == "scara" else manual.before,
-                after_robot_move=None if args.arm == "scara" else manual.after,
+                after_robot_move=after_robot_move,
+                human_move_detector=detect_recorded_move if args.experimental_vision else None,
             )
             print(f"Порог confidence: {args.min_confidence}; ожидание: {args.observation_timeout} с")
+            if args.experimental_vision:
+                return run_experimental_replay(controller, video)
             return run_session(controller, video=video)
     except (KeyboardInterrupt, EOFError):
         print("\nДемонстрация остановлена.")
