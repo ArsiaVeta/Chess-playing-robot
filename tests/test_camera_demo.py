@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+
 import chess
 import cv2
 import numpy as np
@@ -5,6 +7,7 @@ import pytest
 
 from src.chess_core.game import ChessGame
 from src.common.squares import square_to_image_rc
+from src.controller import camera_demo
 from src.controller.camera_demo import ManualRobotTurn, build_parser
 from src.controller.game_controller import GameController, GameState
 from src.robot.mock_arm import MockArm
@@ -142,3 +145,60 @@ def test_board_vision_controller_with_emulated_usb_arm():
         assert game.board.piece_map() == arm.pieces == source.pieces
         assert peer.position == config.reference
     arm.close()
+
+
+
+@pytest.mark.parametrize("arm_mode", ["mock", "scara"])
+def test_live_demo_handles_stable_mismatch_after_robot_move(arm_mode, monkeypatch):
+    fen = "4k3/8/8/8/8/8/4P3/4K3 w - - 0 1"
+    start = chess.Board(fen)
+    source = PhysicalBoard(start)
+    source.pieces.pop(chess.E2)
+    corners = np.float32([(0, 320), (320, 320), (320, 0), (0, 0)])
+
+    monkeypatch.setattr(camera_demo, "LiveCameraFrames", lambda index: source)
+    monkeypatch.setattr(camera_demo.EngineConfig, "from_file", lambda path: None)
+    monkeypatch.setattr(
+        camera_demo, "StockfishEngine", lambda config: nullcontext(camera_demo.RecordedReply("e2e4"))
+    )
+    monkeypatch.setattr(
+        camera_demo.SerialTransport, "open",
+        lambda config: camera_demo.SerialTransport(camera_demo.EmulatedSerial(config)),
+    )
+    monkeypatch.setattr(
+        camera_demo, "vision_from_inputs",
+        lambda source, args, options: BoardVision(source, corners, (320, 320), image({})),
+    )
+
+    def check_controller(controller, *, video):
+        assert video is None
+        assert controller.step() is GameState.WAIT_HUMAN
+        assert not controller.has_reference
+        assert not controller.arm.log
+
+        source.pieces = start.piece_map()
+        expected = GameState.ERROR if arm_mode == "scara" else GameState.VERIFY_ROBOT
+        assert controller.step() is expected
+        assert not controller.game.history
+        assert len(controller.arm.log) == 1
+
+        if expected is GameState.ERROR:
+            assert controller.error.startswith("VERIFY_ROBOT:")
+            assert "Observed position does not match" in controller.error
+        else:
+            assert controller.step() is GameState.VERIFY_ROBOT
+            assert not controller.game.history
+            moved = start.copy()
+            moved.push_uci("e2e4")
+            source.pieces = moved.piece_map()
+            expected = GameState.WAIT_HUMAN
+
+        assert controller.step() is expected
+        assert len(controller.arm.log) == 1
+        return 0
+
+    monkeypatch.setattr(camera_demo, "run_session", check_controller)
+    assert camera_demo.main([
+        "--empty", "empty.png", "--fen", fen, "--robot-color", "white", "--min-confidence", "0.5",
+        "--arm", arm_mode, "--scara-config", "config/scara.example.toml", "--confirm-reference",
+    ]) == 0

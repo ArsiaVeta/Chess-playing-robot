@@ -305,6 +305,7 @@ def main(argv=None) -> int:
                 min_confidence=args.min_confidence,
                 observation_timeout=args.observation_timeout,
                 wait_for_expected_position=video is None or args.experimental_vision,
+                wait_for_robot_position=False if args.arm == "scara" else None,
                 before_robot_move=prepare_real_move if args.arm == "scara" else manual.before,
                 after_robot_move=after_robot_move,
                 human_move_detector=detect_recorded_move if args.experimental_vision else None,

@@ -57,6 +57,7 @@ class GameController:
         min_confidence: float = 0.9,
         observation_timeout: float = 10.0,
         wait_for_expected_position: bool = False,
+        wait_for_robot_position: bool | None = None,
         before_robot_move: Callable[[MovePlan], None] | None = None,
         after_robot_move: Callable[[MovePlan], None] | None = None,
         human_move_detector: Callable[[chess.Board, BoardObservation, BoardObservation], MoveDetection] | None = None,
@@ -73,6 +74,9 @@ class GameController:
         self.min_confidence = min_confidence
         self.observation_timeout = observation_timeout
         self._wait_for_expected_position = wait_for_expected_position
+        self._wait_for_robot_position = (
+            wait_for_expected_position if wait_for_robot_position is None else wait_for_robot_position
+        )
         self.before_robot_move = before_robot_move
         self.after_robot_move = after_robot_move
         self._human_move_detector = human_move_detector
@@ -114,7 +118,9 @@ class GameController:
             observation = self._read_observation(initial=True)
             if observation is None or not self._reliable(observation):
                 return
-            if not self._matches_position(self.game.board, observation):
+            if not self._matches_position(
+                self.game.board, observation, wait=self._wait_for_expected_position
+            ):
                 return
             self._confirm_observation(observation)
         elif self.game.turn != self.robot_color:
@@ -175,14 +181,15 @@ class GameController:
         assert move is not None
         expected = self.game.board.copy(stack=False)
         expected.push(move)
-        if not self._matches_position(expected, observation):
+        if not self._matches_position(expected, observation, wait=self._wait_for_robot_position):
             return
         changed = {
             chess.square_name(square) for square in chess.SQUARES
             if self.game.board.piece_at(square) != expected.piece_at(square)
         }
         if not changed.issubset(observation.changed_squares):
-            self._position_mismatch("Observed changes do not match the robot move")
+            if not self._wait_for_robot_position:
+                raise ValueError("Observed changes do not match the robot move")
             return
         self._confirm_observation(observation)
         self.game.push(move)
@@ -207,13 +214,10 @@ class GameController:
             confidence >= self.min_confidence for confidence in observation.confidence.values()
         )
 
-    def _matches_position(self, board: chess.Board, observation: BoardObservation) -> bool:
+    @staticmethod
+    def _matches_position(board: chess.Board, observation: BoardObservation, *, wait: bool) -> bool:
         occupied = {chess.square_name(square) for square in board.piece_map()}
-        if occupied == observation.occupied_squares:
-            return True
-        self._position_mismatch("Observed position does not match the expected position")
-        return False
-
-    def _position_mismatch(self, message: str) -> None:
-        if not self._wait_for_expected_position:
-            raise ValueError(message)
+        matches = occupied == observation.occupied_squares
+        if not matches and not wait:
+            raise ValueError("Observed position does not match the expected position")
+        return matches
