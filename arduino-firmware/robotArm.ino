@@ -84,6 +84,13 @@ bool setReference() {
 
 void stopSteppers() {
   setStepperEnable(false);
+  // Cancel old targets too, so the idle completion barrier can run after OFF.
+  stepperRotate.setPosition(stepperRotate.getPosition());
+  stepperLower.setPosition(stepperLower.getPosition());
+  stepperHigher.setPosition(stepperHigher.getPosition());
+#if RAIL
+  stepperExtruder.setPosition(stepperExtruder.getPosition());
+#endif
   jogAxis = nullptr;
   positionKnown = false;
   interpolator.setCurrentPos(interpolator.getPosmm());
@@ -285,6 +292,17 @@ void executeCommand(Cmd cmd) {
         return;
       case 106: fan.enable(true); return;
       case 107: fan.enable(false); return;
+      case 115:
+#if SCARA && GRIPPER == 1 && !RAIL
+        SERIALX.println(F("DONE M115 SCARA-USB/1"));
+#else
+        SERIALX.println(F("ERR SCARA-USB/1 requires SCARA, servo gripper and no rail"));
+#endif
+        return;
+      case 400:
+        // Queue dispatch waits for interpolation, physical STEP targets and dwell.
+        SERIALX.println(F("DONE M400"));
+        return;
     }
   }
   SERIALX.print(F("// Unknown Cmd "));

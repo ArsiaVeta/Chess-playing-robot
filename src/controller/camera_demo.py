@@ -17,6 +17,10 @@ from src.controller.game_controller import GameController, GameState
 from src.robot.arm import MovePiece, PlaceReservePiece, RemovePiece
 from src.robot.mock_arm import MockArm
 from src.robot.move_planner import MovePlan
+from src.robot.scara_arm import ScaraArm
+from src.robot.scara_config import ScaraConfig
+from src.robot.scara_emulator import EmulatedSerial
+from src.robot.serial_transport import SerialTransport
 from src.vision.board_transform import CONFIG_PATH, load_calibration, load_warped_board, warp_board
 from src.vision.board_vision import BoardVision
 from src.vision.camera import VideoSource
@@ -180,6 +184,10 @@ def build_parser():
     parser.add_argument("--observation-timeout", type=float, default=10.0)
     parser.add_argument("--robot-color", choices=("white", "black"), default="black")
     parser.add_argument("--fen", default=chess.STARTING_FEN)
+    parser.add_argument("--arm", choices=("mock", "emulator", "scara"), default="mock")
+    parser.add_argument("--scara-config", type=Path, default=Path("config/scara.local.toml"))
+    parser.add_argument("--confirm-reference", action="store_true",
+                        help="Подтверждение ручной установки руки в исходную позу G92")
     return parser
 
 
@@ -218,6 +226,10 @@ def main(argv=None) -> int:
         parser.error("--empty-at используется с --empty-video")
     if args.reply_at is not None and (not math.isfinite(args.reply_at) or args.reply_at < 0):
         parser.error("--reply-at должен быть неотрицательным конечным временем")
+    if args.arm == "scara" and args.video is not None:
+        parser.error("Реальная рука используется только с живой камерой")
+    if args.arm == "scara" and not args.confirm_reference:
+        parser.error("Установите руку в исходную позу прошивки и передайте --confirm-reference")
     try:
         game = ChessGame(args.fen)
         if not game.board.is_valid():
@@ -235,8 +247,26 @@ def main(argv=None) -> int:
             options["calibrate_occupancy_from"] = frozenset(
                 chess.square_name(square) for square in game.board.piece_map()
             )
-        arm = MockArm(game.board)
         with ExitStack() as stack:
+            if args.arm == "mock":
+                arm = MockArm(game.board)
+                slots = tuple(f"capture-{i}" for i in range(1, 33))
+            else:
+                config = ScaraConfig.from_file(args.scara_config)
+                if args.arm == "scara":
+                    transport = SerialTransport.open(config)
+                else:
+                    transport = SerialTransport(EmulatedSerial(config), timeout=config.timeout)
+                stack.callback(transport.close)
+                arm = ScaraArm(game.board, config, transport)
+                stack.callback(arm.close)
+                arm.initialize(reference_confirmed=True)
+                slots = tuple(config.slots)
+
+            def prepare_real_move(plan):
+                arm.sync_position(game.board)
+                print(f"Рука выполняет ответ: {plan.move.uci()}")
+
             if args.video is None:
                 engine = stack.enter_context(StockfishEngine(EngineConfig.from_file(args.engine_config)))
                 source = stack.enter_context(LiveCameraFrames(args.camera))
@@ -271,11 +301,12 @@ def main(argv=None) -> int:
             controller = GameController(
                 game, vision, engine, arm,
                 robot_color=args.robot_color == "white",
-                capture_slots=tuple(f"capture-{i}" for i in range(1, 33)),
+                capture_slots=slots,
                 min_confidence=args.min_confidence,
                 observation_timeout=args.observation_timeout,
                 wait_for_expected_position=video is None or args.experimental_vision,
-                before_robot_move=manual.before, after_robot_move=after_robot_move,
+                before_robot_move=prepare_real_move if args.arm == "scara" else manual.before,
+                after_robot_move=after_robot_move,
                 human_move_detector=detect_recorded_move if args.experimental_vision else None,
             )
             print(f"Порог confidence: {args.min_confidence}; ожидание: {args.observation_timeout} с")

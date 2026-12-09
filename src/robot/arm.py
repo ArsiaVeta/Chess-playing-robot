@@ -34,6 +34,7 @@ class ActionStatus(Enum):
     TIMEOUT = "TIMEOUT"
     EMERGENCY_STOP = "EMERGENCY_STOP"
     INVALID = "INVALID"
+    COMMUNICATION_ERROR = "COMMUNICATION_ERROR"
 
 
 @dataclass(frozen=True)
