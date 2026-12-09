@@ -64,10 +64,49 @@ def test_errors_and_acknowledgements_cannot_count_as_completed_motion(reply):
     with pytest.raises((OSError, TimeoutError)):
         transport.command("G1 X0 Y200 Z0 F20")
     assert transport.faulted
-    assert peer.writes == [b"G1 X0 Y200 Z0 F20\rM400\r", b"M18\r"]
+    assert peer.writes == [b"G1 X0 Y200 Z0 F20\rM400\r", b"\x00\rM18\r"]
     with pytest.raises(ProtocolError):
         transport.command("M3")
     assert len(peer.writes) == 2
+
+
+@pytest.mark.parametrize("cut", range(1, len(b"G1 X0 Y200 Z0 F20\rM400\r")))
+@pytest.mark.parametrize("stop_write_limit", [None, 1, 2])
+def test_short_write_discards_fragment_and_stops_axes(cut, stop_write_limit):
+    class ShortWriteSerial(EmulatedSerial):
+        interrupt_next = False
+
+        def write(self, data):
+            if self.interrupt_next:
+                self.interrupt_next = False
+                super().write(data[:cut])
+                return cut
+            if stop_write_limit is not None:
+                data = data[:stop_write_limit]
+            return super().write(data)
+
+    config = ScaraConfig()
+    peer = ShortWriteSerial(config)
+    transport = SerialTransport(peer, timeout=0.01)
+    # Bypass fault injection while setting the initial state.
+    EmulatedSerial.write(peer, b"G92\rM17\r")
+    peer._response.clear()
+    assert peer.enabled
+    before = len(peer.commands)
+    peer.interrupt_next = True
+    with pytest.raises(ProtocolError, match="Incomplete write"):
+        transport.command("G1 X0 Y200 Z0 F20")
+    received = peer.commands[before:]
+    assert received[-1] == "M18"
+    assert not any("M4M18" in command for command in received)
+    assert not peer.enabled
+    assert not peer.reference_known
+    assert transport.faulted
+    # A fragment ending before the first terminator must never become a move.
+    if cut <= len(b"G1 X0 Y200 Z0 F20"):
+        assert peer.position == config.reference
+    with pytest.raises(ProtocolError, match="recovery"):
+        transport.command("M17")
 
 
 def test_probe_rejects_old_firmware():

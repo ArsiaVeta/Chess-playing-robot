@@ -86,7 +86,14 @@ class SerialTransport:
         self.faulted = True
         if not self.closed and not already_stopped:
             try:
-                self.connection.write(b"M18\r")
+                # The firmware discards a line containing NUL. Do not terminate
+                # a partial G1 as valid G-code: it could execute omitted axes.
+                remaining = b"\x00\rM18\r"
+                while remaining:
+                    written = self.connection.write(remaining)
+                    if not isinstance(written, int) or not 0 < written <= len(remaining):
+                        break
+                    remaining = remaining[written:]
             except OSError:
                 pass
 

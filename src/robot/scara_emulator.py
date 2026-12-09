@@ -32,6 +32,9 @@ class EmulatedSerial:
         return len(data)
 
     def _execute(self, command):
+        # Match Command::handleGcode(): NUL invalidates the entire input line.
+        if "\x00" in command:
+            return "rs"
         if command == "M115":
             return "DONE M115 SCARA-USB/1"
         if command == "M400":
