@@ -109,3 +109,36 @@ def test_recorded_reply_must_be_legal():
 
     with pytest.raises(ValueError, match="невозможен"):
         RecordedReply("d7d5").choose_move(chess.Board())
+
+
+def test_board_vision_controller_with_emulated_usb_arm():
+    from src.robot.scara_arm import ScaraArm
+    from src.robot.scara_config import ScaraConfig
+    from src.robot.scara_emulator import EmulatedSerial
+    from src.robot.serial_transport import SerialTransport
+
+    game = ChessGame("4k3/8/8/2p5/8/8/3P4/4K3 w - - 0 1")
+    config = ScaraConfig(slots={"taken": (-177.5, 105)})
+    peer = EmulatedSerial(config)
+    arm = ScaraArm(game.board, config, SerialTransport(peer))
+    arm.initialize(reference_confirmed=True)
+    source = PhysicalBoard(game.board)
+
+    def enter(message):
+        assert len(game.history) == 1
+        source.pieces = dict(arm.pieces)
+
+    manual = ManualRobotTurn(game, arm, prompt=enter, output=lambda text: None)
+    corners = np.float32([(0, 320), (320, 320), (320, 0), (0, 0)])
+    with BoardVision(source, corners, (320, 320), image({})) as vision:
+        controller = GameController(
+            game, vision, CaptureEngine(), arm, min_confidence=0.5,
+            capture_slots=("taken",), before_robot_move=manual.before, after_robot_move=manual.after,
+        )
+        assert controller.step() is GameState.WAIT_HUMAN
+        source.pieces[chess.D4] = source.pieces.pop(chess.D2)
+        assert controller.step() is GameState.WAIT_HUMAN, controller.error
+        assert [move.uci() for move in game.history] == ["d2d4", "c5d4"]
+        assert game.board.piece_map() == arm.pieces == source.pieces
+        assert peer.position == config.reference
+    arm.close()
