@@ -2,11 +2,14 @@
 
 from copy import copy
 from dataclasses import dataclass, replace
+from math import degrees
 
 import chess
 
 from src.robot.arm import ActionResult, ActionStatus, Arm, MovePiece, RemovePiece, PlaceReservePiece
 from src.robot.scara_config import DEFAULT_LINK_LENGTHS, MAX_SPEED, MIN_SPEED, Point, finite_number
+from src.robot.scara_geometry import joint_angles
+from src.robot.serial_transport import ProtocolError
 
 
 @dataclass(frozen=True)
@@ -58,6 +61,40 @@ class ScaraArm(Arm):
             self.branch = -1
             self.shoulder = 0.0
             self.ready = True
+            self._verify_if_supported()
+        except BaseException:
+            self._stop()
+            raise
+
+    def _verify_if_supported(self):
+        if getattr(self.transport, "supports_checked_commands", False):
+            self.verify_position()
+
+    def verify_position(self):
+        """Check the controller's calculated pose. M114 is not encoder feedback."""
+        if not self.transport.supports_scara_branch:
+            raise ValueError("Команда M114 доступна после обновления прошивки.")
+        try:
+            report = self.transport.command("M114")
+            if not self.ready:
+                return report
+            if report is None:
+                raise ProtocolError("Arduino потеряла референс")
+            point = self.position
+            _, elbow = joint_angles(point.x, point.y, self.config.link1, self.config.link2, self.branch)
+            # M114 prints mm to 3 decimals and angles to 2. AVR float32 loses
+            # some angular precision near the fully extended reference.
+            if (report.branch != self.branch
+                    or max(abs(point.x - report.x), abs(point.y - report.y), abs(point.z - report.z)) > 0.0011
+                    or abs(degrees(self.shoulder) - report.shoulder_deg) > 0.15
+                    or abs(degrees(elbow) - report.elbow_deg) > 0.15):
+                raise ProtocolError(
+                    f"Позиции расходятся. Arduino X{report.x:g} Y{report.y:g} Z{report.z:g} B{report.branch} "
+                    f"({report.shoulder_deg:g}°, {report.elbow_deg:g}°), "
+                    f"ожидалось X{point.x:g} Y{point.y:g} Z{point.z:g} B{self.branch} "
+                    f"({degrees(self.shoulder):.2f}°, {degrees(elbow):.2f}°)"
+                )
+            return report
         except BaseException:
             self._stop()
             raise
@@ -91,7 +128,11 @@ class ScaraArm(Arm):
         if not finite_number(speed) or not MIN_SPEED <= speed <= MAX_SPEED:
             raise ValueError("Скорость должна быть от 5 до 250 мм/с")
 
-    def _send(self, commands, *, on_command=None):
+    def _send(self, commands, *, on_command=None, verify_start=True):
+        if not commands:
+            return
+        if verify_start:
+            self._verify_if_supported()
         for command in commands:
             self.transport.command(command.wire)
             if command.position is not None:
@@ -100,11 +141,12 @@ class ScaraArm(Arm):
                 self.shoulder = command.shoulder
             if on_command is not None:
                 on_command(command)
+        self._verify_if_supported()
 
     def _send_jog(self, commands):
         self._require_branch_support(commands)
         try:
-            self._send(commands)
+            self._send(commands, verify_start=False)
         except BaseException:
             self._stop()
             raise

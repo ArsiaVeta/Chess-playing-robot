@@ -42,6 +42,36 @@ def test_actions_use_completed_commands_and_match_expected_board(fen, uci, reser
     assert not peer.enabled and peer.closed
 
 
+@pytest.mark.parametrize("problem", ["reference", "x", "z", "branch", "shoulder", "elbow"])
+def test_m114_blocks_motion_on_controller_state_disagreement(problem):
+    class WrongPose(EmulatedSerial):
+        def _execute(self, command):
+            line = super()._execute(command)
+            if command == "M114" and self.reference_known:
+                if problem == "reference":
+                    return "POS UNKNOWN"
+                fields = line.split()
+                index, wrong = {
+                    "x": (1, "X314.01"), "z": (3, "Z-0.1"), "branch": (4, "B1"),
+                    "shoulder": (6, "-360.00"), "elbow": (8, "0.5")
+                }[problem]
+                fields[index] = wrong
+                return " ".join(fields)
+            return line
+
+    config = ScaraConfig()
+    peer = WrongPose(config)
+    arm = ScaraArm(chess.Board(), config, SerialTransport(peer))
+    arm.transport.probe()
+    assert arm.verify_position() is None
+    arm.initialize(reference_confirmed=True)
+    with pytest.raises(ProtocolError):
+        arm.verify_position()
+    assert not peer.enabled and arm.faulted and peer.commands[-1] == "M18"
+    with pytest.raises(RuntimeError):
+        arm.jog(Point(200, 60, -5))
+
+
 class ReplySerial:
     def __init__(self, reply):
         self.reply = bytearray(reply)

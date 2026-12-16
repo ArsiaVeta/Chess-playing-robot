@@ -668,7 +668,12 @@ class CalibrationWindow(QMainWindow):
                 and not self.arm.transport.closed and not self.disconnecting)
         ready = live and self.arm.ready
         self.activity.setVisible(not idle)
-        set_badge(self.connection_badge, "USB подключён" if live else "USB отключён", live)
+        checked = live and getattr(self.arm.transport, "supports_checked_commands", False)
+        set_badge(self.connection_badge, ("USB · CRC16" if checked else "USB подключён") if live else "USB отключён", live)
+        self.connection_badge.setToolTip(
+            "Контрольная сумма команды и номер подтверждения. Сверка позиции через M114."
+            if checked else "Проверка CRC16 требует обновлённой прошивки robotArm." if live else ""
+        )
         set_badge(self.reference_badge, "Референс задан" if ready else "Нет референса", ready)
         if self.report:
             count = self.report["checks"]["reachable_cells"]
@@ -1169,9 +1174,9 @@ class CalibrationWindow(QMainWindow):
             elif line == "M400":
                 arm.transport.barrier()
             elif line == "M114":
-                if not arm.transport.supports_scara_branch:
-                    raise ValueError("Команда M114 доступна после обновления прошивки.")
-                arm.transport.command(line)
+                arm.verify_position()
+                return ("Расчётная позиция Arduino совпадает с программой. Физическое положение не измеряется."
+                        if arm.ready else "Референс в приложении ещё не задан. Ответ Arduino в журнале.")
             elif command == "G4":
                 if len(args) != 1 or not args[0].startswith("T"):
                     raise ValueError("Укажите длительность паузы в секундах, например G4 T0.5")
@@ -1185,7 +1190,7 @@ class CalibrationWindow(QMainWindow):
                 raise ValueError("Доступны G0/G1, G4, M3/M5, M106/M107, M114/M115, M400 и M18. Референс задаётся в окне.")
 
         self.serial_input.clear()
-        self._submit(send, lambda _: self.status.setText("Команда подтверждена."))
+        self._submit(send, lambda message: self.status.setText(message or "Команда подтверждена."))
 
     def _disconnect(self, checked=False, *, reason=""):
         if self.connect_cancel is not None:

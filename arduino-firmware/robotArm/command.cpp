@@ -16,6 +16,37 @@ static bool endsWord(char c) {
   return c == '\0' || c == ';' || c == ' ' || c == '\t';
 }
 
+static bool readHex16(const char* p, uint16_t& result) {
+  result = 0;
+  for (byte i = 0; i < 4; ++i) {
+    char c = p[i];
+    byte digit;
+    if ('0' <= c && c <= '9') digit = c - '0';
+    else if ('A' <= c && c <= 'F') digit = c - 'A' + 10;
+    else return false;
+    result = (uint16_t)((result << 4) | digit);
+  }
+  return true;
+}
+
+// CRC-16/CCITT over the exact bytes "@NNNN:command", initial value 0xffff.
+// Verify before parsing any axis. Numbers and CRC are four uppercase hex digits.
+static bool unpackCommand(char* message, byte length, uint16_t& sequence) {
+  if (length < 12 || message[5] != ':' || message[length - 5] != '*') return false;
+  uint16_t expected;
+  if (!readHex16(message + 1, sequence) || !sequence ||
+      !readHex16(message + length - 4, expected)) return false;
+  uint16_t crc = 0xffff;
+  for (byte i = 0; i < length - 5; ++i) {
+    crc ^= (uint16_t)(byte)message[i] << 8;
+    for (byte bit = 0; bit < 8; ++bit)
+      crc = (uint16_t)((crc << 1) ^ ((crc & 0x8000) ? 0x1021 : 0));
+  }
+  if (crc != expected) return false;
+  message[length - 5] = '\0';
+  return true;
+}
+
 static const char* allowedWords(char id, int number) {
   if (id == 'G') {
     switch (number) {
@@ -47,16 +78,23 @@ bool Command::handleGcode() {
   while (SERIALX.available()) {
     char c = SERIALX.read();
     if (c == '\r' || c == '\n') {
-      message[length] = '\0';
+      const byte bytes = length;
+      message[bytes] = '\0';
       length = 0;
-      const char* line = skipSpaces(message);
-      if (discardLine) {
+      uint16_t sequence = 0;
+      const bool checked = message[0] == '@';
+      const bool valid = !discardLine && (checked ? unpackCommand(message, bytes, sequence) : bytes <= 95);
+      const char* line = valid ? skipSpaces(message + (checked ? 6 : 0)) : message;
+      if (!valid) {
         discardLine = false;
         printErr();
-      } else if (*line == '\0' || *line == ';') {
+      } else if (!checked && (*line == '\0' || *line == ';')) {
         continue;
       } else if (processMessage(line)) {
+        command.sequence = sequence;
         return true;
+      } else if (checked && (*line == '\0' || *line == ';')) {
+        printErr();
       }
       // Do not swallow a bad line and dispatch the next motion as if it
       // belonged to a valid batch. The dispatcher will cancel the queue.
@@ -77,7 +115,7 @@ bool Command::processMessage(const char* line) {
     return false;
   }
 
-  Cmd parsed = {*line++, 0, NAN, NAN, NAN, 0, NAN, 0, false, NAN};
+  Cmd parsed = {*line++, 0, NAN, NAN, NAN, 0, NAN, 0, false, NAN, 0};
   if (parsed.id == 'O' && strncmp(line, "FF", 2) == 0) {
     line = skipSpaces(line + 2);
     if (*line == '\0' || *line == ';') {

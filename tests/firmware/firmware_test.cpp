@@ -1,5 +1,9 @@
 #include <cassert>
 #include <iostream>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 #include "robotArm.ino"
 
 static void tick(unsigned long us = 1000) {
@@ -117,6 +121,11 @@ int main(int argc, char**) {
   Serial.take();
   if (argc > 1) {
     // Bridge for the Python transport and planner integration tests.
+#ifdef _WIN32
+    // Preserve the sketch's literal CR terminator before the bridge newline.
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     std::string wire;
     while (std::getline(std::cin, wire))
       std::cout << run(wire) << "#\n" << std::flush;

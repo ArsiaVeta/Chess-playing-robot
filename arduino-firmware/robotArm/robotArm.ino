@@ -52,6 +52,8 @@ RampsStepper* jogAxis = nullptr;
 unsigned long dwellStarted = 0;
 unsigned long dwellMs = 0;
 bool batchFailed = false;
+uint16_t barrierSequence = 0;
+uint16_t lastSequence = 0;
 #if GRIPPER == 1
 unsigned long servoStarted = 0;
 #endif
@@ -68,6 +70,7 @@ struct PathCheck {
 PathCheck path;
 
 void rejectCommand(const __FlashStringHelper* error) {
+  barrierSequence = 0;
   queue.clear();
   path.active = false;
   batchFailed = true;
@@ -122,6 +125,8 @@ bool setReference() {
 }
 
 void stopSteppers() {
+  barrierSequence = 0;
+  lastSequence = 0;
   setStepperEnable(false);
   // Cancel old targets too, so the idle completion barrier can run after OFF.
   stepperRotate.setPosition(stepperRotate.getPosition());
@@ -373,6 +378,7 @@ void cmdJog(const Cmd& cmd) {
 }
 
 void executeCommand(Cmd cmd) {
+  if (cmd.id != 'M' || cmd.num != 400) barrierSequence = cmd.sequence;
   if (cmd.id == 'G') {
     switch (cmd.num) {
       case 0:
@@ -422,6 +428,7 @@ void executeCommand(Cmd cmd) {
         SERIALX.println(F("CAP SCARA_BRANCH"));
         SERIALX.println(F("CAP SCARA_LIMITS"));
         SERIALX.println(F("CAP SCARA_GEOMETRY_CONFIG"));
+        SERIALX.println(F("CAP SCARA_CRC16"));
         SERIALX.print(F("CAP SCARA_GEOMETRY "));
         SERIALX.print(geometry.getLink1(), 3);
         SERIALX.print(' ');
@@ -437,7 +444,13 @@ void executeCommand(Cmd cmd) {
         return;
       case 400:
         // Queue dispatch waits for interpolation, physical STEP targets and dwell.
-        SERIALX.println(F("DONE M400"));
+        if (barrierSequence) {
+          SERIALX.print(F("DONE M400 N"));
+          SERIALX.println(barrierSequence);
+          barrierSequence = 0;
+        } else {
+          SERIALX.println(F("DONE M400"));
+        }
         return;
       case 665:
         if (!SCARA || motionEnabled || jogAxis) {
@@ -488,17 +501,33 @@ void updateMotion() {
 #endif
 }
 
+bool acceptSequence(const Cmd& cmd) {
+  // A numbered session may still issue plain probes and barriers. M18 always
+  // preempts the queue, including as the first command after a reconnect.
+  if (!cmd.sequence) {
+    return !lastSequence || (cmd.id == 'M' && (cmd.num == 115 || cmd.num == 400));
+  }
+  const uint16_t expected = lastSequence == 0xffff ? 1 : lastSequence + 1;
+  if (lastSequence && cmd.sequence != expected) return false;
+  lastSequence = cmd.sequence;
+  return true;
+}
+
 void loop() {
   if (command.handleGcode()) {
     const Cmd cmd = command.getCmd();
     if (cmd.id == 'M' && cmd.num == 18) {
       stopSteppers();
+      lastSequence = barrierSequence = cmd.sequence;
       SERIALX.println(F("OFF"));
     } else if (cmd.id == '?') {
       rejectCommand(nullptr); // The parser already reported the error.
+    } else if (!acceptSequence(cmd)) {
+      rejectCommand(F("ERR Invalid command sequence. Send M18"));
     } else if (batchFailed && !(cmd.id == 'M' && (cmd.num == 114 || cmd.num == 115))) {
       SERIALX.println(F("ERR Send M18 to clear failed command batch"));
     } else if (cmd.id == 'X' || cmd.id == 'Y' || cmd.id == 'Z') {
+      barrierSequence = cmd.sequence;
       cmdJog(cmd);
     } else if (queue.push(cmd)) {
       printOk();

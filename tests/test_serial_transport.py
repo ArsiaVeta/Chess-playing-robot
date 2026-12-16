@@ -59,6 +59,57 @@ def test_corrupt_firmware_capabilities_do_not_pass_probe(response):
     assert transport.faulted and not transport.probed
 
 
+@pytest.mark.parametrize("position", [
+    None, "POS UNKNOWN\nPOS UNKNOWN", "POS X1 Y2 Z3 B1", "POS X1 Y2 Z3 B1 SHOULDER 0 ELBOW 181",
+    "POS XNaN Y2 Z3 B1 SHOULDER 0 ELBOW 0", "POS X1 Y2 Z3 B0 SHOULDER 0 ELBOW 0",
+])
+def test_position_requires_one_valid_report_before_barrier(position):
+    class Faulty(EmulatedSerial):
+        def _execute(self, command):
+            return position if command == "M114" else super()._execute(command)
+
+    transport = SerialTransport(Faulty(ScaraConfig()))
+    with pytest.raises(ProtocolError, match="position"):
+        transport.command("M114")
+    assert transport.faulted
+
+
+@pytest.mark.parametrize("suffix", ["", " N15", " N17", " N16 extra"])
+def test_stale_completion_cannot_confirm_a_numbered_command(suffix):
+    class OldAcknowledgement(EmulatedSerial):
+        def _execute(self, command):
+            if command == "M115":
+                return "CAP SCARA_CRC16\n" + super()._execute(command)
+            if command.startswith("@"):
+                return None
+            if command == "M400":
+                return "DONE M400" + suffix
+            return super()._execute(command)
+
+    peer = OldAcknowledgement(ScaraConfig())
+    transport = SerialTransport(peer)
+    transport.probe()
+    transport._sequence = 15
+    with pytest.raises(ProtocolError, match="Unexpected completion"):
+        transport.command("G92")
+    assert peer.commands[1].startswith("@0010:G92*")
+    assert transport.faulted and peer.commands[-1] == "M18"
+
+
+def test_checked_connection_cannot_silently_downgrade_on_second_probe():
+    class LostCapabilities(EmulatedSerial):
+        def _execute(self, command):
+            if command == "M115" and len(self.commands) == 1:
+                return "CAP SCARA_CRC16\n" + super()._execute(command)
+            return super()._execute(command)
+
+    transport = SerialTransport(LostCapabilities(ScaraConfig()))
+    transport.probe()
+    with pytest.raises(ProtocolError, match="CRC"):
+        transport.probe()
+    assert transport.faulted and not transport.probed
+
+
 def test_disabling_mid_command_is_not_a_completed_movement():
     class UnexpectedOff(EmulatedSerial):
         def _execute(self, command):
