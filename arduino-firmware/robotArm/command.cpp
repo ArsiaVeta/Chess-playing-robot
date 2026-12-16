@@ -43,7 +43,7 @@ bool Command::processMessage(const char* line) {
     return false;
   }
 
-  Cmd parsed = {*line++, 0, NAN, NAN, NAN, 0, NAN, 0};
+  Cmd parsed = {*line++, 0, NAN, NAN, NAN, 0, NAN, 0, false, NAN};
   if (parsed.id == 'O' && strncmp(line, "FF", 2) == 0) {
     line = skipSpaces(line + 2);
     if (*line == '\0' || *line == ';') {
@@ -98,7 +98,8 @@ bool Command::processMessage(const char* line) {
       case 'Z': parsed.valueZ = value; break;
       case 'E': parsed.valueE = value; break;
       case 'F': parsed.valueF = value; break;
-      case 'T': parsed.valueT = value; break;
+      case 'T': parsed.valueT = value; parsed.hasT = true; break;
+      case 'B': parsed.valueB = value; break;
       default: printErr(); return false;
     }
   }

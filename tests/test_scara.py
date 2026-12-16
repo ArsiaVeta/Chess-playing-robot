@@ -1,4 +1,5 @@
 from dataclasses import replace
+import math
 
 import chess
 import pytest
@@ -6,8 +7,9 @@ import pytest
 from src.robot.arm import ActionStatus, MovePiece
 from src.robot.move_planner import plan_move
 from src.robot.scara_arm import ScaraArm
-from src.robot.scara_config import Point, ScaraConfig
+from src.robot.scara_config import BoardCalibration, Point, ScaraConfig
 from src.robot.scara_emulator import EmulatedSerial
+from src.robot.scara_geometry import joint_angles
 from src.robot.serial_transport import ProtocolError, SerialTransport
 
 
@@ -163,3 +165,149 @@ def test_geometry_and_reference_confirmation():
     arm = ScaraArm(chess.Board(), config, SerialTransport(EmulatedSerial(config)))
     with pytest.raises(ValueError):
         arm.initialize()
+
+
+@pytest.fixture
+def calibrated_arm_config():
+    return ScaraConfig(board_calibration=BoardCalibration(
+        Point(270.5, -115, 0), Point(271, 115, 0), Point(39.5, -118, 0)
+    ))
+
+
+def test_inverse_branches_and_reference_switch_for_board_moves(calibrated_arm_config):
+    config = calibrated_arm_config
+    h8 = config.square(chess.H8, 0)
+    for branch, expected in ((-1, (141.71, -135.58)), (1, (-1.01, 135.58))):
+        shoulder, elbow = joint_angles(h8.x, h8.y, config.link1, config.link2, branch)
+        assert tuple(map(math.degrees, (shoulder, elbow))) == pytest.approx(expected, abs=0.02)
+        assert (
+            config.link1 * math.cos(shoulder) + config.link2 * math.cos(shoulder + elbow),
+            config.link1 * math.sin(shoulder) + config.link2 * math.sin(shoulder + elbow),
+        ) == pytest.approx((h8.x, h8.y))
+    peer = EmulatedSerial(config)
+    trace = []
+    arm = ScaraArm(chess.Board(), config, SerialTransport(peer, trace=lambda *line: trace.append(line)))
+    arm.initialize(reference_confirmed=True)
+    arm.move_above(config.square(chess.A8, 0))
+    assert arm.branch == -1
+    arm.move_above(h8)
+    assert arm.branch == peer.branch == 1
+    assert peer.position == h8
+    assert [line for line in peer.commands if line.startswith("G1")][-2:] == [
+        "G1 X314.000 Y0.000 Z0.000 F50.000",
+        "G1 X40.000 Y112.000 Z0.000 F50.000 B1",
+    ]
+    arm.transport.command("M114")
+    assert ("RX", "POS X40.000 Y112.000 Z0.000 B1 SHOULDER -1.01 ELBOW 135.58") in trace
+    arm.move_above(config.square(chess.A8, 0))
+    assert arm.branch == peer.branch == -1
+
+
+def test_firmware_rejects_branch_change_from_bent_pose(calibrated_arm_config):
+    config = calibrated_arm_config
+    peer = EmulatedSerial(config)
+    arm = ScaraArm(chess.Board(), config, SerialTransport(peer))
+    arm.initialize(reference_confirmed=True)
+    start = arm.move_above(config.square(chess.A8, 0))
+    with pytest.raises(ProtocolError, match="requires straight reference"):
+        arm.transport.command("G1 X40 Y112 B1")
+    assert peer.position == start
+    assert peer.branch == -1
+
+
+def test_manual_branch_respects_joint_limits_without_falling_back():
+    config = ScaraConfig(elbow_limits=(0, 170))
+    peer = EmulatedSerial(config)
+    arm = ScaraArm(chess.Board(), config, SerialTransport(peer))
+    arm.initialize(reference_confirmed=True)
+    target = replace(config.reference, x=config.reference.x - 0.5)
+    sent = len(peer.commands)
+    with pytest.raises(ValueError, match="Локоть"):
+        arm.jog(target, branch=-1)
+    assert len(peer.commands) == sent
+    assert arm.jog(target) == target
+    assert arm.branch == peer.branch == 1
+
+
+def test_joint_limits_check_the_whole_path_before_motion(calibrated_arm_config):
+    config = replace(calibrated_arm_config, shoulder_limits=(-20, 20))
+    peer = EmulatedSerial(config)
+    arm = ScaraArm(chess.Board(), config, SerialTransport(peer))
+    arm.initialize(reference_confirmed=True)
+    assert "M665 X-20 Y20" in peer.commands
+    h8 = config.square(chess.H8, 0)
+    config.check_joint_path(h8, h8, 1)
+    before = len(peer.commands)
+    with pytest.raises(ValueError, match="Первое плечо"):
+        arm.move_above(h8)
+    assert peer.commands[before:] == []
+    with pytest.raises(ProtocolError, match="path exceeds joint limits"):
+        arm.transport.command("G1 X40 Y112 F5 B1")
+    assert peer.position == config.reference and peer.branch == -1
+
+
+def test_post_checks_intermediate_links_and_switches_to_clear_branch(calibrated_arm_config):
+    config = replace(calibrated_arm_config, posts={"стойка": (0, 100, 8, "first"),
+                                                   "ось": (0, 0, 25, "second")})
+    peer = EmulatedSerial(config)
+    arm = ScaraArm(chess.Board(), config, SerialTransport(peer))
+    arm.initialize(reference_confirmed=True)
+    h8 = config.square(chess.H8, 0)
+    for point in (config.reference, h8):
+        config.check_joint_path(point, point, -1)
+    with pytest.raises(ValueError, match="стойка"):
+        config.check_joint_path(config.reference, h8, -1)
+    assert arm.move_above(h8) == h8
+    assert arm.branch == 1
+
+
+def test_legacy_firmware_never_receives_a_move_requiring_a_branch_switch(calibrated_arm_config):
+    class LegacySerial(EmulatedSerial):
+        def _execute(self, command):
+            if command == "M115":
+                return "DONE M115 SCARA-USB/1"
+            return super()._execute(command)
+
+    config = calibrated_arm_config
+    peer = LegacySerial(config)
+    arm = ScaraArm(chess.Board(), config, SerialTransport(peer))
+    arm.initialize(reference_confirmed=True)
+    before = len(peer.commands)
+    with pytest.raises(ValueError, match="Обновите прошивку"):
+        arm.move_above(config.square(chess.H8, 0))
+    assert peer.commands[before:] == []
+
+
+def test_link_lengths_are_set_and_verified_before_enabling_motors():
+    config = ScaraConfig(link1=151.125, link2=164.384)
+    peer = EmulatedSerial(ScaraConfig())
+    arm = ScaraArm(chess.Board(), config, SerialTransport(peer))
+    arm.initialize(reference_confirmed=True)
+    assert peer.commands == [
+        "M115", "M18", "M400", "M669 X151.125 Y164.384", "M400", "M115",
+        "M665", "M400", "G92", "M400", "M17", "M400",
+    ]
+    assert arm.transport.link_lengths == (151.125, 164.384)
+    assert arm.position == peer.position == Point(315.509, 0, 0)
+    target = Point(315.0, 10, 0)
+    assert arm.move_above(target) == peer.position == target
+    with pytest.raises(ProtocolError, match="axes disabled"):
+        arm.transport.command("M669 X153 Y161")
+
+
+@pytest.mark.parametrize("fail", ["unsupported", "ignored"])
+def test_unconfirmed_firmware_geometry_is_rejected_before_motor_enable(fail):
+    class UnconfirmedGeometry(EmulatedSerial):
+        def _execute(self, command):
+            if command == "M115" and fail == "unsupported":
+                return super()._execute(command).replace("CAP SCARA_GEOMETRY_CONFIG\n", "")
+            if command.startswith("M669 "):
+                return None
+            return super()._execute(command)
+
+    config = ScaraConfig(link1=151, link2=164)
+    peer = UnconfirmedGeometry(ScaraConfig())
+    arm = ScaraArm(chess.Board(), config, SerialTransport(peer))
+    with pytest.raises(ValueError, match="Обновите прошивку" if fail == "unsupported" else "не подтвердила"):
+        arm.initialize(reference_confirmed=True)
+    assert "G92" not in peer.commands and "M17" not in peer.commands

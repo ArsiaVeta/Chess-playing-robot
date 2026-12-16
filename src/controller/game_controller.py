@@ -61,6 +61,7 @@ class GameController:
         before_robot_move: Callable[[MovePlan], None] | None = None,
         after_robot_move: Callable[[MovePlan], None] | None = None,
         human_move_detector: Callable[[chess.Board, BoardObservation, BoardObservation], MoveDetection] | None = None,
+        auto_verify_robot: bool = True,
     ):
         if not 0 <= min_confidence <= 1:
             raise ValueError("min_confidence must be between 0 and 1")
@@ -79,6 +80,7 @@ class GameController:
         )
         self.before_robot_move = before_robot_move
         self.after_robot_move = after_robot_move
+        self.auto_verify_robot = auto_verify_robot
         self._human_move_detector = human_move_detector
         self.state = GameState.FINISHED if game.outcome else GameState.WAIT_HUMAN
         self.error: str | None = None
@@ -171,7 +173,8 @@ class GameController:
         self.state = GameState.VERIFY_ROBOT
         if self.after_robot_move is not None:
             self.after_robot_move(plan)
-        self._verify_robot()
+        if self.auto_verify_robot:
+            self._verify_robot()
 
     def _verify_robot(self) -> None:
         observation = self._read_observation()

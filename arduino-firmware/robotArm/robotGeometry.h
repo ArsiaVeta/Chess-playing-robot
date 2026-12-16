@@ -3,18 +3,41 @@
 
 class RobotGeometry {
 public:
-  static bool isPathReachable(float x0, float y0, float x1, float y1, float z1);
+  RobotGeometry();
+  bool setLengths(float first, float second);
+  float getLink1() const { return link1; }
+  float getLink2() const { return link2; }
+  float getReferenceX() const { return referenceX; }
+  bool isStraightReference(float x, float y) const;
+  bool isPathReachable(float x0, float y0, float x1, float y1, float z1) const;
   bool set(float x, float y, float z);
   void reset();
+  bool setLimits(float minShoulder, float maxShoulder, float minElbow, float maxElbow);
+  bool hasLimits() const { return shoulderLimited || elbowLimited; }
+  int getBranch() const { return branch; }
+  void setBranch(int value) { branch = value; }
+  float getShoulderRad() const;
+  float getElbowRad() const { return elbow; }
   float getRotRad() const { return rot; }
   float getLowRad() const { return low; }
   float getHighRad() const { return high; }
 
 private:
+  float link1;
+  float link2;
+  float referenceX;
   bool hasPrevious = false;
-  float rot;
-  float low;
-  float high;
+  int branch = -1;
+  float rot = 0;
+  float low = 0;
+  float high = 0;
+  float elbow = 0;
+  bool shoulderLimited = false;
+  bool elbowLimited = false;
+  float shoulderMin = 0;
+  float shoulderMax = 0;
+  float elbowMin = 0;
+  float elbowMax = 0;
 };
 
 #endif

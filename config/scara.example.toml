@@ -10,11 +10,23 @@ axis_to_rank8 = 35.0
 travel_z = 0.0
 grip_z = -83.0
 release_z = -80.0
-speed = 20.0
+speed = 50.0
+# Set false when decreasing the controller's Z physically raises the arm.
+# Then travel_z < release_z <= grip_z. Optional Z bounds are numeric and include zero.
+# z_positive_up = false
+# min_z = -83.0
+# max_z = 0.0
+# Optional measured joint ranges in degrees. Both ranges must include zero.
+# shoulder_limits = [-60.0, 60.0]
+# elbow_limits = [-145.0, 145.0]
 
 # Starting geometry from the reference project. Calibrate board position and
-# heights on the assembled arm. SG90 angles 35/85 and screw lead 2 mm are
-# configured on Arduino in config.h, not sent as servo-angle commands.
+# heights on the assembled arm. Set the SG90 angles and the measured screw
+# travel per turn in arduino-firmware/robotArm/config.h.
 # Add measured slot coordinates in mm before using captures or promotions.
 # [slots]
 # capture-1 = [-177.5, 105.0]
+# Optional upright guard zones as [x, y, radius_with_clearance] in mm.
+# Add "first" or "second" to check only that link. Omit it to check both.
+# [posts]
+# pivot = [0.0, 0.0, 25.0, "second"]

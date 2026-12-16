@@ -1,11 +1,14 @@
 """Coordinate calibration for the current SCARA firmware."""
 
 from dataclasses import dataclass, field
+import json
 import math
 from pathlib import Path
 import tomllib
 
 import chess
+
+from src.robot.scara_geometry import check_joint_path
 
 
 @dataclass(frozen=True)
@@ -14,6 +17,57 @@ class Point:
     y: float
     z: float
 
+    def rounded(self):
+        return Point(round(self.x, 3), round(self.y, 3), round(self.z, 3))
+
+
+CALIBRATION_SQUARES = ("a1", "h1", "a8")
+DEFAULT_LINK_LENGTHS = (153.0, 161.0)
+FIRMWARE_Z_MIN, FIRMWARE_Z_MAX = -140.0, 210.0
+
+
+@dataclass(frozen=True)
+class BoardCalibration:
+    a1: Point
+    h1: Point
+    a8: Point
+
+    def __post_init__(self):
+        for point in (self.a1, self.h1, self.a8):
+            for value in (point.x, point.y, point.z):
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                    raise ValueError("Координаты опорных точек должны быть конечными числами")
+        ux, uy = self.h1.x - self.a1.x, self.h1.y - self.a1.y
+        vx, vy = self.a8.x - self.a1.x, self.a8.y - self.a1.y
+        if abs(ux * vy - uy * vx) <= math.hypot(ux, uy) * math.hypot(vx, vy) * 1e-6:
+            raise ValueError("Точки a1, h1 и a8 должны быть разными и не лежать на одной прямой")
+
+    def square(self, square):
+        column, row = chess.square_file(square), chess.square_rank(square)
+        return Point(
+            self.a1.x + (self.h1.x - self.a1.x) * column / 7 + (self.a8.x - self.a1.x) * row / 7,
+            self.a1.y + (self.h1.y - self.a1.y) * column / 7 + (self.a8.y - self.a1.y) * row / 7,
+            self.a1.z + (self.h1.z - self.a1.z) * column / 7 + (self.a8.z - self.a1.z) * row / 7,
+        )
+
+    @classmethod
+    def from_file(cls, path):
+        with Path(path).open(encoding="utf-8") as file:
+            data = json.load(file)
+        if not isinstance(data, dict) or data.get("version") != 1:
+            raise ValueError("Неизвестный формат калибровки доски")
+        try:
+            return cls(**{name: Point(**data["anchors"][name]) for name in CALIBRATION_SQUARES})
+        except (KeyError, TypeError) as error:
+            raise ValueError("В калибровке нужны точки a1, h1 и a8 с полями x, y, z") from error
+
+
+@dataclass(frozen=True)
+class PieceHeights:
+    height: float | None = None
+    grip_z: float | None = None
+    release_z: float | None = None
+
 
 @dataclass(frozen=True)
 class ScaraConfig:
@@ -21,15 +75,27 @@ class ScaraConfig:
     baudrate: int = 9600
     timeout: float = 60.0
     boot_delay: float = 2.0
-    link1: float = 153.0
-    link2: float = 161.0
+    link1: float = DEFAULT_LINK_LENGTHS[0]
+    link2: float = DEFAULT_LINK_LENGTHS[1]
     square_size: float = 35.0
     axis_to_rank8: float = 35.0
     travel_z: float = 0.0
     grip_z: float = -83.0
     release_z: float = -80.0
-    speed: float = 20.0
+    speed: float = 50.0
     slots: dict[str, tuple[float, float]] = field(default_factory=dict)
+    board_calibration: BoardCalibration | None = None
+    min_z: float | None = None
+    grip_angle: int | None = None
+    open_angle: int | None = None
+    piece_heights: dict[str, PieceHeights] = field(default_factory=dict)
+    clearance: float = 2.0
+    reserve: dict[str, str] = field(default_factory=dict)
+    shoulder_limits: tuple[float, float] | None = None
+    elbow_limits: tuple[float, float] | None = None
+    posts: dict[str, tuple[float, float, float] | tuple[float, float, float, str]] = field(default_factory=dict)
+    max_z: float | None = None
+    z_positive_up: bool = True
 
     def __post_init__(self):
         if not isinstance(self.port, str) or not self.port.strip():
@@ -37,35 +103,124 @@ class ScaraConfig:
         if isinstance(self.baudrate, bool) or not isinstance(self.baudrate, int) or self.baudrate <= 0:
             raise ValueError("baudrate must be a positive integer")
         for name in ("timeout", "boot_delay", "link1", "link2", "square_size",
-                     "axis_to_rank8", "travel_z", "grip_z", "release_z", "speed"):
+                     "axis_to_rank8", "travel_z", "grip_z", "release_z", "speed", "clearance"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise ValueError(f"{name} must be a finite number")
         if min(self.timeout, self.link1, self.link2, self.square_size) <= 0 or self.speed < 5:
             raise ValueError("Lengths and timeout must be positive; speed must be at least 5 mm/s")
-        if self.boot_delay < 0 or not -140 <= self.grip_z < self.release_z < self.travel_z <= 210:
-            raise ValueError("Expected -140 <= grip_z < release_z < travel_z <= 210")
-        # G92 in the current firmware sets INITIAL_Z = 0.
-        if self.travel_z != 0:
-            raise ValueError("travel_z must match INITIAL_Z=0 in the current firmware")
+        for name in ("link1", "link2"):
+            length = round(getattr(self, name), 3)
+            if not 0.001 <= length <= 9999:
+                raise ValueError("Длина звена должна быть в диапазоне от 0,001 до 9999 мм")
+            object.__setattr__(self, name, length)
+        if self.boot_delay < 0 or self.clearance < 0:
+            raise ValueError("Задержка подключения и запас высоты должны быть неотрицательными")
+        if type(self.z_positive_up) is not bool:
+            raise ValueError("Укажите направление подъёма по Z")
+        for value in (self.min_z, self.max_z):
+            if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+                raise ValueError("Пределы координаты Z должны быть конечными числами")
+        if not FIRMWARE_Z_MIN <= self.lower_z <= 0 <= self.upper_z <= FIRMWARE_Z_MAX:
+            raise ValueError("Диапазон Z должен включать 0 и лежать в пределах от −140 до +210 мм")
+        if not self._valid_piece_z(self.grip_z, self.release_z):
+            raise ValueError("Z захвата и отпускания должны быть ниже Z переноса. Проверьте направление и пределы Z")
+        for angle in (self.grip_angle, self.open_angle):
+            if angle is not None and (type(angle) is not int or not 0 <= angle <= 180):
+                raise ValueError("Угол серво должен быть целым числом от 0 до 180°")
+        if self.grip_angle is not None and self.grip_angle == self.open_angle:
+            raise ValueError("Углы открытия и закрытия должны отличаться")
+        for symbol, profile in self.piece_heights.items():
+            if symbol not in chess.PIECE_SYMBOLS[1:] or not isinstance(profile, PieceHeights):
+                raise ValueError("Профиль высот должен относиться к типу шахматной фигуры")
+            for value in (profile.height, profile.grip_z, profile.release_z):
+                if value is not None and (
+                    isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+                ):
+                    raise ValueError(f"{symbol}: высоты должны быть конечными числами")
+            if profile.height is not None and profile.height <= 0:
+                raise ValueError(f"{symbol}: высота фигуры должна быть положительной")
+            pick, drop = self.piece_z(chess.Piece.from_symbol(symbol))
+            if not self._valid_piece_z(pick, drop):
+                raise ValueError(f"{symbol}: проверьте высоты захвата и отпускания относительно диапазона Z")
         for name, xy in self.slots.items():
             if not isinstance(name, str) or not name or len(xy) != 2:
                 raise ValueError("Each slot needs a name and [x, y] coordinates")
             self.check_point(Point(*xy, self.grip_z))
+        for name, symbol in self.reserve.items():
+            if name not in self.slots or symbol not in (*"PNBRQK", *"pnbrqk"):
+                raise ValueError("Резервная фигура должна быть привязана к известному слоту")
+        for label, limits, bound in (("Плечо", self.shoulder_limits, 360), ("Локоть", self.elbow_limits, 180)):
+            if limits is not None and (len(limits) != 2 or not all(
+                type(value) in (float, int) and math.isfinite(value) for value in limits
+            ) or not -bound <= limits[0] <= 0 <= limits[1] <= bound or limits[0] == limits[1]):
+                raise ValueError(f"{label}: введите возрастающий диапазон углов, включающий 0°")
+        for name, post in self.posts.items():
+            if not name.strip() or len(post) not in (3, 4) or not all(
+                type(value) in (float, int) and math.isfinite(value) for value in post[:3]
+            ) or post[2] <= 0 or (len(post) == 4 and post[3] not in ("both", "first", "second")):
+                raise ValueError("Стойке нужны имя, координаты X/Y и положительный радиус с зазором")
 
     @classmethod
-    def from_file(cls, path: str | Path):
-        with Path(path).open("rb") as file:
+    def from_file(cls, path: str | Path, *, load_calibration=True):
+        path = Path(path)
+        with path.open("rb") as file:
             data = tomllib.load(file)
-        return cls(**data["scara"], slots=data.get("slots", {}))
+        options = dict(data["scara"])
+        calibration_path = options.pop("board_calibration", None)
+        calibration = None
+        if load_calibration and calibration_path is not None:
+            if not isinstance(calibration_path, str) or not calibration_path.strip():
+                raise ValueError("board_calibration должен содержать путь к JSON")
+            calibration = BoardCalibration.from_file(path.parent / calibration_path)
+        profiles = {name: PieceHeights(**values) for name, values in data.get("pieces", {}).items()}
+        return cls(**options, slots=data.get("slots", {}), board_calibration=calibration,
+                   piece_heights=profiles, reserve=data.get("reserve", {}), posts=data.get("posts", {}))
+
+    @property
+    def has_mechanical_limits(self):
+        return bool(self.shoulder_limits or self.elbow_limits or self.posts)
+
+    def check_joint_path(self, start, end, branch, start_shoulder=None):
+        self.check_segment(start, end)
+        return check_joint_path((start, end), self.link1, self.link2, branch, start_shoulder=start_shoulder,
+                                shoulder_limits=self.shoulder_limits, elbow_limits=self.elbow_limits,
+                                posts=self.posts)
+
+    @property
+    def lower_z(self):
+        return min(0.0, self.grip_z, self.release_z, self.travel_z) if self.min_z is None else self.min_z
+
+    @property
+    def upper_z(self):
+        return max(0.0, self.grip_z, self.release_z, self.travel_z) if self.max_z is None else self.max_z
+
+    def z_height(self, z):
+        return z if self.z_positive_up else -z
+
+    def _valid_piece_z(self, grip, release):
+        return (
+            all(self.lower_z <= z <= self.upper_z for z in (grip, release, self.travel_z))
+            and self.z_height(grip) <= self.z_height(release) < self.z_height(self.travel_z)
+        )
+
+    def piece_z(self, piece):
+        profile = self.piece_heights.get(piece.symbol().lower())
+        return (
+            self.grip_z if profile is None or profile.grip_z is None else profile.grip_z,
+            self.release_z if profile is None or profile.release_z is None else profile.release_z,
+        )
 
     @property
     def reference(self):
-        return Point(self.link1 + self.link2, 0.0, 0.0)
+        return Point(round(self.link1 + self.link2, 3), 0.0, 0.0)
 
     def square(self, square, z):
         if isinstance(square, bool) or not isinstance(square, int) or square not in chess.SQUARES:
             raise ValueError("Invalid chess square")
+        if self.board_calibration is not None:
+            point = self.board_calibration.square(square)
+            return Point(point.x, point.y, z)
         return Point((3.5 - chess.square_file(square)) * self.square_size,
                      (7 - chess.square_rank(square)) * self.square_size + self.axis_to_rank8, z)
 
@@ -81,7 +236,7 @@ class ScaraConfig:
         radius = math.hypot(point.x, point.y)
         if not abs(self.link1 - self.link2) + 1e-6 <= radius <= self.link1 + self.link2 + 1e-6:
             raise ValueError(f"Point outside SCARA workspace: {point}")
-        if not self.grip_z <= point.z <= self.travel_z:
+        if not self.lower_z <= point.z <= self.upper_z:
             raise ValueError(f"Point outside configured heights: {point}")
 
     def check_segment(self, start, end):

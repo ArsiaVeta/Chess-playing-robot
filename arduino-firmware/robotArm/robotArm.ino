@@ -36,7 +36,6 @@ Interpolation interpolator;
 Queue<Cmd> queue(QUEUE_SIZE);
 Command command;
 
-const Point reference = {INITIAL_X, INITIAL_Y, INITIAL_Z, INITIAL_E0};
 const bool hasEndstops = HOME_X_STEPPER || HOME_Y_STEPPER || HOME_Z_STEPPER;
 const int angle_offset = 0;
 bool positionKnown = false;
@@ -66,8 +65,9 @@ bool steppersOnTarget() {
 }
 
 bool setReference() {
+  const Point reference = {SCARA ? geometry.getReferenceX() : (float)INITIAL_X, INITIAL_Y, INITIAL_Z, INITIAL_E0};
   geometry.reset();
-  if (!RobotGeometry::isPathReachable(reference.xmm, reference.ymm, reference.xmm, reference.ymm, reference.zmm) ||
+  if (!geometry.isPathReachable(reference.xmm, reference.ymm, reference.xmm, reference.ymm, reference.zmm) ||
       !geometry.set(reference.xmm, reference.ymm, reference.zmm)) {
     SERIALX.println(F("ERR Invalid configured reference"));
     return false;
@@ -193,12 +193,64 @@ void cmdMove(const Cmd& cmd) {
     !RAIL || isnan(cmd.valueE) ? current.emm : cmd.valueE
   };
 
-  if (cmd.valueF < 0 || !RobotGeometry::isPathReachable(current.xmm, current.ymm, target.xmm, target.ymm, target.zmm) ||
+  if (cmd.valueF < 0 || !geometry.isPathReachable(current.xmm, current.ymm, target.xmm, target.ymm, target.zmm) ||
       (RAIL && (target.emm < 0 || target.emm > RAIL_LENGTH))) {
     SERIALX.println(F("ERR Move outside limits or invalid feed"));
     return;
   }
+  RobotGeometry planned = geometry;
+  if (!isnan(cmd.valueB)) {
+    if (!SCARA || (cmd.valueB != -1.0f && cmd.valueB != 1.0f)) {
+      SERIALX.println(F("ERR SCARA branch must be B-1 or B1"));
+      return;
+    }
+    if (cmd.valueB != geometry.getBranch()) {
+      if (!geometry.isStraightReference(current.xmm, current.ymm) ||
+          fabsf(geometry.getShoulderRad()) >= 0.00001f || fabsf(geometry.getElbowRad()) >= 0.00001f) {
+        SERIALX.println(F("ERR SCARA branch change requires straight reference XY"));
+        return;
+      }
+      planned.setBranch((int)cmd.valueB);
+    }
+  }
+  if (planned.hasLimits()) {
+    const float dx = target.xmm - current.xmm;
+    const float dy = target.ymm - current.ymm;
+    const float dz = target.zmm - current.zmm;
+    const unsigned int samples = max(1U, (unsigned int)ceilf(hypotf(dx, dy)));
+    for (unsigned int step = 1; step <= samples; ++step) {
+      const float part = (float)step / samples;
+      if (!planned.set(current.xmm + dx * part, current.ymm + dy * part, current.zmm + dz * part)) {
+        SERIALX.println(F("ERR SCARA path exceeds joint limits"));
+        return;
+      }
+    }
+  }
+  geometry.setBranch(planned.getBranch());
   interpolator.setInterpolation(target, cmd.valueF);
+}
+
+void reportPosition() {
+  if (!positionKnown) {
+    SERIALX.println(F("POS UNKNOWN"));
+    return;
+  }
+  const Point point = interpolator.getPosmm();
+  SERIALX.print(F("POS X"));
+  SERIALX.print(point.xmm, 3);
+  SERIALX.print(F(" Y"));
+  SERIALX.print(point.ymm, 3);
+  SERIALX.print(F(" Z"));
+  SERIALX.print(point.zmm, 3);
+#if SCARA
+  SERIALX.print(F(" B"));
+  SERIALX.print(geometry.getBranch());
+  SERIALX.print(F(" SHOULDER "));
+  SERIALX.print(geometry.getShoulderRad() * RAD_TO_DEG, 2);
+  SERIALX.print(F(" ELBOW "));
+  SERIALX.print(geometry.getElbowRad() * RAD_TO_DEG, 2);
+#endif
+  SERIALX.println();
 }
 
 void cmdGripper(Cmd& cmd, bool close) {
@@ -209,10 +261,18 @@ void cmdGripper(Cmd& cmd, bool close) {
     byj_gripper.cmdOff(cmd);
   }
 #elif GRIPPER == 1
-  (void)cmd;
+  int angle = close ? SERVO_GRIP_DEGREE : SERVO_UNGRIP_DEGREE;
+  if (cmd.hasT) {
+    const int low = min((int)SERVO_GRIP_DEGREE, (int)SERVO_UNGRIP_DEGREE);
+    const int high = max((int)SERVO_GRIP_DEGREE, (int)SERVO_UNGRIP_DEGREE);
+    if (cmd.valueT < low || cmd.valueT > high) {
+      SERIALX.println(F("ERR Servo angle outside calibrated limits"));
+      return;
+    }
+    angle = lroundf(cmd.valueT);
+  }
   digitalWrite(MOTOR_IN1, close ? HIGH : LOW);
   digitalWrite(MOTOR_IN2, LOW);
-  int angle = close ? SERVO_GRIP_DEGREE : SERVO_UNGRIP_DEGREE;
   servo_motor.write(angle - angle_offset);
   servo_motor.attach(SERVO_PIN);
   delay(300);
@@ -269,7 +329,7 @@ void executeCommand(Cmd cmd) {
       case 92:
         if (motionEnabled || jogAxis) {
           SERIALX.println(F("ERR Send M18 before setting the reference"));
-        } else if (!isnan(cmd.valueX) || !isnan(cmd.valueY) || !isnan(cmd.valueZ) || !isnan(cmd.valueE)) {
+        } else if (!isnan(cmd.valueX) || !isnan(cmd.valueY) || !isnan(cmd.valueZ) || !isnan(cmd.valueE) || !isnan(cmd.valueB)) {
           SERIALX.println(F("ERR Use bare G92 for the configured reference"));
         } else {
           positionKnown = setReference();
@@ -292,8 +352,20 @@ void executeCommand(Cmd cmd) {
         return;
       case 106: fan.enable(true); return;
       case 107: fan.enable(false); return;
+      case 114: reportPosition(); return;
       case 115:
 #if SCARA && GRIPPER == 1 && !RAIL
+        SERIALX.println(F("CAP SCARA_BRANCH"));
+        SERIALX.println(F("CAP SCARA_LIMITS"));
+        SERIALX.println(F("CAP SCARA_GEOMETRY_CONFIG"));
+        SERIALX.print(F("CAP SCARA_GEOMETRY "));
+        SERIALX.print(geometry.getLink1(), 3);
+        SERIALX.print(' ');
+        SERIALX.println(geometry.getLink2(), 3);
+        SERIALX.print(F("CAP SG90 "));
+        SERIALX.print((int)SERVO_GRIP_DEGREE);
+        SERIALX.print(' ');
+        SERIALX.println((int)SERVO_UNGRIP_DEGREE);
         SERIALX.println(F("DONE M115 SCARA-USB/1"));
 #else
         SERIALX.println(F("ERR SCARA-USB/1 requires SCARA, servo gripper and no rail"));
@@ -302,6 +374,22 @@ void executeCommand(Cmd cmd) {
       case 400:
         // Queue dispatch waits for interpolation, physical STEP targets and dwell.
         SERIALX.println(F("DONE M400"));
+        return;
+      case 665:
+        if (!SCARA || motionEnabled || jogAxis) {
+          SERIALX.println(F("ERR Set SCARA joint limits with axes disabled"));
+        } else if (!geometry.setLimits(cmd.valueX, cmd.valueY, cmd.valueZ, cmd.valueE)) {
+          SERIALX.println(F("ERR Joint limits must be ordered ranges including zero"));
+        }
+        return;
+      case 669:
+        if (!SCARA || motionEnabled || jogAxis) {
+          SERIALX.println(F("ERR Set SCARA link lengths with axes disabled"));
+        } else if (!geometry.setLengths(cmd.valueX, cmd.valueY)) {
+          SERIALX.println(F("ERR Use M669 X<link1> Y<link2> in mm (0.001..9999)"));
+        } else {
+          positionKnown = false;
+        }
         return;
     }
   }

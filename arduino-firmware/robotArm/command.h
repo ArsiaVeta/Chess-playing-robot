@@ -11,7 +11,9 @@ struct Cmd {
   float valueZ;
   float valueF;
   float valueE;
-  float valueT; 
+  float valueT;
+  bool hasT;
+  float valueB;
 };
 
 class Command {
@@ -23,7 +25,7 @@ class Command {
     char message[96];
     byte length = 0;
     bool discardLine = false;
-    Cmd command = {'\0', 0, NAN, NAN, NAN, 0, NAN, 0};
+    Cmd command = {'\0', 0, NAN, NAN, NAN, 0, NAN, 0, false, NAN};
 };
 
 void printErr();

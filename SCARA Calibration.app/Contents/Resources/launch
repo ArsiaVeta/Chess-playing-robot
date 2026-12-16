@@ -1,0 +1,11 @@
+#!/bin/sh
+
+cd "$(dirname "$0")/../../.." || exit 1
+export PYTHONDONTWRITEBYTECODE=1
+
+if ! .venv/bin/python -c 'from PySide6 import QtWidgets; import chess, serial' >/dev/null 2>&1; then
+    /usr/bin/osascript -e 'display alert "Калибровка SCARA" message "В локальном окружении .venv нужны зависимости из requirements-calibration.txt. Инструкция находится в README проекта." as critical'
+    exit 1
+fi
+
+exec .venv/bin/python -m src.robot.scara_calibration_app

@@ -1,0 +1,445 @@
+from dataclasses import replace
+import json
+from threading import Event
+from time import monotonic
+
+import chess
+import pytest
+import cv2
+import numpy as np
+
+pytest.importorskip("PySide6.QtWidgets")
+
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+
+from src.robot.scara_calibration_app import CalibrationWindow, JOG_STEPS, list_ports
+from src.robot.scara_config import BoardCalibration, PieceHeights, Point, ScaraConfig
+from src.robot.scara_emulator import EmulatedSerial
+from src.robot.serial_transport import SerialTransport
+from src.robot.workbench_controls import ArmSettings, HeightSettings
+from src.robot.workbench_settings import WorkbenchSettings
+
+
+def wait_for(predicate):
+    deadline = monotonic() + 2
+    while not predicate() and monotonic() < deadline:
+        QTest.qWait(20)
+    assert predicate()
+
+
+@pytest.fixture
+def window(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr(list_ports, "comports", lambda: [])
+    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.StandardButton.Ok)
+
+    def fake_open(config, **kwargs):
+        transport = SerialTransport(EmulatedSerial(config), timeout=config.timeout, trace=kwargs.get("trace"))
+        transport.probe()
+        return transport
+
+    monkeypatch.setattr(SerialTransport, "open", fake_open)
+    app = QApplication.instance() or QApplication([])
+    window = CalibrationWindow(ScaraConfig())
+    window.port.setCurrentText("/dev/cu.test")
+    window.show()
+    app.processEvents()
+    yield window
+    window.close()
+    wait_for(lambda: not window.isVisible())
+
+
+def connect_and_confirm(window):
+    window.connect_button.click()
+    wait_for(lambda: window.arm is not None)
+    window.reference_button.click()
+    wait_for(lambda: window.arm.ready)
+    wait_for(lambda: window.pending is None)
+
+
+def test_window_teaches_calculates_and_saves_without_terminal(window, tmp_path, monkeypatch):
+    assert not window.moves[0].isEnabled()
+    connect_and_confirm(window)
+
+    def jog(button, distance):
+        window.step.setValue(distance)
+        window.moves[button].click()
+        wait_for(lambda: window.pending is None)
+
+    jog(0, 191.5)
+    window.speed.setValue(20)
+    jog(3, 280)
+    commands = window.arm.transport.connection.commands
+    assert "G1 X122.500 Y0.000 Z0.000 F50.000" in commands
+    assert "G1 X122.500 Y280.000 Z0.000 F20.000" in commands
+    jog(4, 1)
+    window.mark_buttons["a1"].click()
+    jog(0, 245)
+    window.mark_buttons["h1"].click()
+    jog(1, 245)
+    jog(2, 245)
+    window.mark_buttons["a8"].click()
+    assert window.xyz.text() == "X=122.500 Y=35.000 Z=-1.000"
+    window.check_button.click()
+    assert window.table.rowCount() == 64
+    assert "2016/2016" in window.routes.toPlainText()
+    output = tmp_path / "board.json"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args, **kwargs: (str(output), "JSON"))
+    window.save_button.click()
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["source"] == "usb"
+    assert report["cells"]["e4"] == {"x": -17.5, "y": 175, "z": -1}
+
+
+def test_step_slider_and_quick_jogs_use_their_own_distances(window):
+    assert not window.step_slider.isEnabled()
+    assert not any(button.isEnabled() for button in window.quick_moves.values())
+    connect_and_confirm(window)
+    window.step.setValue(2.345)
+    assert window.step.value() == 2.345
+    window.step_slider.setValue(JOG_STEPS.index(10))
+    assert window.step.value() == 10
+    assert window.arm.position == window.config.reference
+
+    window.speed.setValue(15)
+    for button in (
+        window.moves[0],
+        window.quick_moves["x", -1, 0.5],
+        window.quick_moves["y", 1, 5],
+        window.quick_moves["z", -1, 25],
+        window.quick_moves["z", 1, 25],
+    ):
+        button.click()
+        wait_for(lambda: window.pending is None)
+
+    commands = window.arm.transport.connection.commands
+    assert [command for command in commands if command.startswith("G1 ")] == [
+        "G1 X304.000 Y0.000 Z0.000 F15.000",
+        "G1 X303.500 Y0.000 Z0.000 F15.000",
+        "G1 X303.500 Y5.000 Z0.000 F15.000",
+        "G1 X303.500 Y5.000 Z-25.000 F15.000",
+        "G1 X303.500 Y5.000 Z0.000 F15.000",
+    ]
+    assert window.step.value() == 10
+
+
+def test_manual_jog_can_select_the_elbow_branch_at_reference(window):
+    connect_and_confirm(window)
+    window.jog_branch.setCurrentIndex(window.jog_branch.findData(1))
+    window.quick_moves["x", -1, 0.5].click()
+    wait_for(lambda: window.pending is None)
+    peer = window.arm.transport.connection
+    assert window.arm.branch == peer.branch == 1
+    assert window.joint_position.text().startswith("B1")
+
+    window.quick_moves["y", 1, 5].click()
+    wait_for(lambda: window.pending is None)
+    assert window.arm.branch == peer.branch == 1
+    assert window.arm.position.y == 5
+
+    window.jog_branch.setCurrentIndex(window.jog_branch.findData(-1))
+    command_count = len(peer.commands)
+    window.quick_moves["x", -1, 0.5].click()
+    wait_for(lambda: window.pending is None)
+    assert "референс" in window.status.text()
+    assert len(peer.commands) == command_count
+
+    window.park.click()
+    wait_for(lambda: window.pending is None)
+    window.quick_moves["x", -1, 0.5].click()
+    wait_for(lambda: window.pending is None)
+    assert window.arm.branch == peer.branch == -1
+    assert window.joint_position.text().startswith("B-1")
+
+
+def test_usb_gripper_controls_work_before_reference(window, monkeypatch):
+    peer = EmulatedSerial(window.config)
+    transport = SerialTransport(peer)
+    transport.probe()
+    monkeypatch.setattr(SerialTransport, "open", lambda config, **kwargs: transport)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.StandardButton.Ok)
+    window.port.setCurrentText("/dev/cu.test")
+    window.connect_button.click()
+    wait_for(lambda: window.arm is not None)
+    assert not window.moves[0].isEnabled()
+    for button, expected in zip(window.gripper_buttons, (95, 65)):
+        assert button.isEnabled()
+        button.click()
+        wait_for(lambda: window.pending is None)
+        assert peer.servo_angle == expected
+        assert window.status.text() == "Arduino подтвердила команду захвата."
+    assert "G92" not in peer.commands and "M17" not in peer.commands
+    assert not peer.enabled
+
+
+def test_edited_link_lengths_reach_arduino_when_reference_is_confirmed(window, monkeypatch):
+    peer = EmulatedSerial(window.config)
+    transport = SerialTransport(peer)
+    transport.probe()
+    monkeypatch.setattr(SerialTransport, "open", lambda config, **kwargs: transport)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.StandardButton.Ok)
+
+    def edit_geometry(dialog):
+        dialog.fields["link1"].setValue(151)
+        dialog.fields["link2"].setValue(164)
+        dialog.accept()
+        return dialog.result()
+
+    monkeypatch.setattr(ArmSettings, "exec", edit_geometry)
+    window.settings.click()
+    window.port.setCurrentText("/dev/cu.test")
+    window.connect_button.click()
+    wait_for(lambda: window.arm is not None)
+    assert "X=315.000" in window.status.text()
+    assert not peer.enabled and not any(line.startswith("M669") for line in peer.commands)
+    window.reference_button.click()
+    wait_for(lambda: window.pending is None)
+    assert "M669 X151.000 Y164.000" in peer.commands
+    assert window.xyz.text() == "X=315.000 Y=0.000 Z=0.000"
+    assert peer.config.link1 == 151 and peer.config.link2 == 164 and peer.enabled
+
+
+def test_usb_stop_interrupts_pending_move_and_requires_a_new_reference(window, monkeypatch):
+    move_received = Event()
+
+    class SlowMove(EmulatedSerial):
+        def write(self, data):
+            written = super().write(data)
+            if data.startswith(b"G1 "):
+                self._response.clear()
+                move_received.set()
+            return written
+
+    peer = SlowMove(window.config)
+    transport = SerialTransport(peer, timeout=10)
+    monkeypatch.setattr(SerialTransport, "open", lambda config, **kwargs: transport)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.StandardButton.Ok)
+    window.port.setCurrentText("/dev/cu.test")
+    window.connect_button.click()
+    wait_for(lambda: window.pending is None)
+    assert "G92" not in peer.commands and "M17" not in peer.commands
+    assert not window.moves[0].isEnabled()
+
+    window.reference_button.click()
+    wait_for(lambda: window.pending is None)
+    window.speed.setValue(15.5)
+    window.moves[0].click()
+    wait_for(move_received.is_set)
+    assert "G1 X313.000 Y0.000 Z0.000 F15.500" in peer.commands
+    assert not window.speed.isEnabled()
+    assert not window.step_slider.isEnabled()
+    assert not any(button.isEnabled() for button in window.quick_moves.values())
+    assert not window.mark_buttons["a1"].isEnabled()
+    assert window.stop_button.isEnabled()
+    window.stop_button.click()
+    wait_for(lambda: window.arm is None)
+    assert peer.closed and not peer.enabled and not peer.reference_known
+    assert not window.moves[0].isEnabled()
+
+
+def test_absolute_map_navigation_and_serial_monitor(window, tmp_path, monkeypatch):
+    board_map = tmp_path / "scara-board.json"
+    board_map.write_text(json.dumps({"version": 1, "anchors": {
+        "a1": {"x": 122.5, "y": 280, "z": -5},
+        "h1": {"x": -122.5, "y": 280, "z": -5},
+        "a8": {"x": 122.5, "y": 35, "z": -5},
+    }}), encoding="utf-8")
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args, **kwargs: (str(board_map), "JSON"))
+    window.load_button.click()
+    assert window.table.rowCount() == 64
+    connect_and_confirm(window)
+    for axis, value in (("x", 160), ("y", 80), ("z", -7)):
+        window.absolute[axis].setValue(value)
+    window.send_xyz.click()
+    wait_for(lambda: window.pending is None)
+    peer = window.arm.transport.connection
+    assert "G1 X160.000 Y80.000 Z0.000 F50.000 B1" in peer.commands
+    assert "G1 X160.000 Y80.000 Z-7.000 F50.000" in peer.commands
+    window.table.selectRow(0)
+    window.goto_button.click()
+    wait_for(lambda: window.pending is None)
+    moves = [line for line in peer.commands if line.startswith("G1")]
+    assert moves[-2:] == [
+        "G1 X160.000 Y80.000 Z0.000 F50.000",
+        "G1 X122.500 Y280.000 Z0.000 F50.000",
+    ]
+    window.serial_input.setText("G1 Z-6 F7")
+    window.serial_send.click()
+    wait_for(lambda: window.pending is None)
+    assert window.xyz.text() == "X=122.500 Y=280.000 Z=-6.000"
+    wait_for(lambda: "RX  DONE M400" in window.serial_log.toPlainText())
+    assert "TX  G1 X122.500 Y280.000 Z-6.000 F7.000" in window.serial_log.toPlainText()
+    window.serial_input.setText("M3 T72")
+    window.serial_send.click()
+    wait_for(lambda: window.pending is None)
+    assert peer.servo_angle == 72
+
+
+@pytest.mark.parametrize("capture", (False, True))
+def test_trial_checks_then_executes_a_calibrated_transfer_over_usb(window, monkeypatch, capture):
+    window.config = replace(window.config, slots={"Снятые": (220, 30)}, piece_heights={
+        "p": PieceHeights(height=35, grip_z=-75, release_z=-73),
+        "n": PieceHeights(height=45, grip_z=-69, release_z=-67),
+    })
+    calibration = BoardCalibration(Point(270.5, -115, 0), Point(271, 115, 0), Point(39.5, -118, 0))
+    window._show_report(calibration)
+    if capture:
+        window.trial_occupant.setCurrentIndex(window.trial_occupant.findData("n"))
+    assert not window.trial_run.isEnabled()
+    connect_and_confirm(window)
+    assert window.trial_run.isEnabled()
+    peer = window.arm.transport.connection
+    before = len(peer.commands)
+    window.speed.setValue(12.5)
+    window.trial_check.click()
+    step_count = window.trial_steps.rowCount()
+    assert step_count and len(peer.commands) == before
+
+    with monkeypatch.context() as cancelled:
+        cancelled.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.StandardButton.Cancel)
+        window.trial_run.click()
+    assert len(peer.commands) == before
+
+    window.trial_run.click()
+    wait_for(lambda: window.pending is None)
+    commands = peer.commands[before:]
+    from_cell = calibration.square(chess.E2).rounded()
+    to_cell = calibration.square(chess.E4).rounded()
+    grip = f"G1 X{from_cell.x:.3f} Y{from_cell.y:.3f} Z-75.000 F12.500"
+    drop = f"G1 X{to_cell.x:.3f} Y{to_cell.y:.3f} Z-73.000 F12.500"
+    assert commands.index(grip) < commands.index(drop)
+    assert [command for command in commands if command in ("M3", "M5")] == ["M5", "M3", "M5"] * (1 + capture)
+    if capture:
+        assert commands.index("G1 X220.000 Y30.000 Z-67.000 F12.500") < commands.index(grip)
+    assert peer.position == window.arm.config.reference
+    assert window.arm.pieces == {} and window.arm.captured == {}
+    assert window.trial_steps.rowCount() == step_count
+    assert all(window.trial_steps.item(row, 3).text() == "Подтверждён" for row in range(step_count))
+
+
+def test_legacy_emulator_map_is_rejected_for_usb_trials(window, tmp_path):
+    path = tmp_path / "scara-board.json"
+    path.write_text(json.dumps({"version": 1, "source": "emulator", "anchors": {
+        "a1": {"x": 122.5, "y": 280, "z": -5},
+        "h1": {"x": -122.5, "y": 280, "z": -5},
+        "a8": {"x": 122.5, "y": 35, "z": -5},
+    }}), encoding="utf-8")
+    connect_and_confirm(window)
+    window._read_map(path)
+    assert not window.trial_run.isEnabled()
+    assert window.calibration is None
+    assert "карта, записанная на реальной руке" in window.status.text()
+
+
+def test_invalid_transfer_does_not_remove_the_piece_at_the_destination(window):
+    window.config = replace(window.config, slots={"Снятые": (220, 30)})
+    calibration = BoardCalibration(Point(325, -115, 0), Point(271, 115, 0), Point(39.5, -118, 0))
+    window._show_report(calibration)
+    window.trial_source.setCurrentText("a1")
+    window.trial_occupant.setCurrentIndex(window.trial_occupant.findData("n"))
+    connect_and_confirm(window)
+    peer = window.arm.transport.connection
+    before = len(peer.commands)
+    window.trial_run.click()
+    assert window.pending is None
+    assert "Пробный ход отклонён" in window.status.text()
+    assert len(peer.commands) == before
+
+
+def test_negative_z_raises_and_live_heights_take_effect_without_referencing_again(window, tmp_path, monkeypatch):
+    window.profile_path = tmp_path / "workbench.local"
+    window._show_report(BoardCalibration(Point(270.5, -115, 0), Point(271, 115, 0), Point(39.5, -118, 0)))
+    connect_and_confirm(window)
+    window.quick_moves["z", -1, 25].click()
+    wait_for(lambda: window.pending is None)
+    arm = window.arm
+    peer = arm.transport.connection
+    assert arm.position.z == -25
+    before = len(peer.commands)
+
+    def edit_heights(dialog):
+        assert dialog.current_z == -25
+        dialog.heights.direction.setCurrentIndex(dialog.heights.direction.findData(False))
+        for field, value in (("max_z", 15), ("travel_z", -25), ("grip_z", 10), ("release_z", 8)):
+            dialog.heights.fields[field].setValue(value)
+        dialog.heights.pieces.item(0, 0).setText("30")
+        dialog.accept()
+        return dialog.result()
+
+    monkeypatch.setattr(HeightSettings, "exec", edit_heights)
+    assert window.height_settings.isEnabled()
+    window.height_settings.click()
+    assert window.arm is arm and peer.reference_known and peer.enabled
+    assert len(peer.commands) == before
+    assert window.z_direction.text() == "Z− вверх · Z+ вниз"
+    assert arm.config.lower_z == -83 and arm.config.upper_z == 15
+    assert WorkbenchSettings.load(tmp_path, window.profile_path).arm == window.config
+    window.trial_run.click()
+    wait_for(lambda: window.pending is None)
+    assert arm.position == arm.config.reference
+    grip = peer.commands.index("G1 X237.786 Y16.000 Z10.000 F50.000", before)
+    lift = peer.commands.index("G1 X237.786 Y16.000 Z-25.000 F50.000", grip)
+    drop = peer.commands.index("G1 X171.786 Y15.143 Z8.000 F50.000", lift)
+    assert grip < lift < drop
+    assert "M18" not in peer.commands[before:] and "G92" not in peer.commands[before:]
+
+
+def test_joint_and_post_settings_survive_reopening_the_profile(window, tmp_path):
+    settings = ArmSettings(window.config, window)
+    lower, upper = settings.joint_fields["shoulder_limits"]
+    lower.setText("-52,5")
+    upper.setText("50")
+    settings._add_post(("Ось", 0, 0, 22), "second")
+    settings.accept()
+    assert settings.config.shoulder_limits == (-52.5, 50)
+    assert settings.config.posts == {"Ось": (0, 0, 22, "second")}
+    path = tmp_path / "workbench.local"
+    WorkbenchSettings(arm=settings.config).save(path)
+    reopened = ArmSettings(WorkbenchSettings.load(tmp_path, path).arm, window)
+    assert reopened.joint_fields["shoulder_limits"][0].text() == "-52.5"
+    assert reopened.posts.cellWidget(0, 4).currentData() == "second"
+
+
+def test_screen_game_through_application(window):
+    window.game_panel.start.click()
+    wait_for(lambda: window.pending is None)
+    assert window.game is not None
+    window.game_panel.move.setText("e2e4")
+    window.game_panel.turn.click()
+    wait_for(lambda: window.pending is None)
+    assert len(window.game.game.history) == 2
+    assert "e2e4" in window.game_panel.log.toPlainText()
+    window.game_panel.finish.click()
+    wait_for(lambda: window.pending is None)
+    assert window.game is None
+
+
+def test_camera_panel_calibrates_from_photo_and_restores_its_profile(window, tmp_path, monkeypatch):
+    photo = tmp_path / "original.png"
+    cv2.imwrite(str(photo), np.full((300, 400, 3), 140, dtype=np.uint8))
+    window.profile_path = tmp_path / "settings.local"
+    window.camera.directory = tmp_path
+    window.sections.setCurrentWidget(window.camera)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args, **kwargs: (str(photo), "PNG"))
+    window.camera._open_photo()
+    QApplication.processEvents()
+    canvas = window.camera.original
+    box = canvas.image_rect()
+    for x, y in ((40, 260), (360, 260), (360, 40), (40, 40)):
+        position = QPoint(round(box.x() + x * box.width() / 400), round(box.y() + y * box.height() / 300))
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=position)
+    assert not window.camera.warped.image.isNull()
+    window.camera.save.click()
+    profile = WorkbenchSettings.load(tmp_path, window.profile_path)
+    assert profile.camera.calibrated_index == 0
+    assert profile.camera.corners == window.camera.settings.corners
+    assert cv2.imread(profile.camera.empty_photo).shape == (300, 400, 3)
+    sample = tmp_path / "piece.png"
+    occupied = cv2.imread(str(photo))
+    cv2.circle(occupied, (60, 245), 10, (240, 240, 240), -1)
+    cv2.imwrite(str(sample), occupied)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args, **kwargs: (str(sample), "PNG"))
+    window.camera.verify_button.click()
+    assert "Занятых клеток: 1." in window.camera.status.text()
