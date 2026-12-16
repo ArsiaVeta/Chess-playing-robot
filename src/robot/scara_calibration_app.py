@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 from serial.tools import list_ports
 
 from src.robot.arm import MovePiece, RemovePiece
+from src.robot.joint_view import JointView
 from src.robot.profile_menu import ProfileMenu
 from src.robot.scara_arm import ScaraArm
 from src.robot.scara_calibrate import build_report, describe_point, print_checks, save_report
@@ -154,6 +155,7 @@ class CalibrationWindow(QMainWindow):
         self.stop_shortcut.activated.connect(self.stop_button.click)
         self.speed.setValue(profile.jog_speed or self.config.speed)
         self.sections.currentChanged.connect(self._refresh)
+        self.tabs.currentChanged.connect(self._map_tab_changed)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll)
@@ -336,6 +338,7 @@ class CalibrationWindow(QMainWindow):
         self.compare_cell.setToolTip("Подведите захват вручную к центру и сравните текущие XYZ с картой")
         self.cell_to_xyz = attach_button(detail, "Взять XY в «XYZ»", self._cell_to_xyz)
         self.cell_to_xyz.setToolTip("Заполнить поля XYZ на высоте переноса без движения руки")
+        self.compare_branches = attach_button(detail, "Сравнить B−1 и B1", self._compare_branches)
         detail.addStretch()
         legend = QLabel("Точки — замеры\nКрасный — есть ошибки\nЖёлтый — доступны не все переносы")
         legend.setWordWrap(True)
@@ -358,6 +361,9 @@ class CalibrationWindow(QMainWindow):
         self.tabs.addTab(self.routes, "Траектории")
         self.xyz_page = self._absolute_controls()
         self.tabs.addTab(self.xyz_page, "XYZ и захват")
+        self.joint_view = JointView()
+        self.joint_view.picked.connect(self._pick_cell)
+        self.tabs.addTab(self.joint_view, "Плечи")
         layout.addWidget(self.tabs)
         actions = QHBoxLayout()
         self.load_button = attach_button(actions, "Открыть карту…", self._load_map)
@@ -379,6 +385,15 @@ class CalibrationWindow(QMainWindow):
             return
         self.table.selectRow(square)
 
+    def _compare_branches(self):
+        self.tabs.setCurrentWidget(self.joint_view)
+
+    def _map_tab_changed(self):
+        if self.tabs.currentWidget() is self.joint_view and self.report:
+            if self._selected_cell() is None:
+                self._pick_cell(chess.D4)
+            self._refresh()
+
     def _selected_cell(self):
         row = self.table.currentRow()
         if self.report is None or row < 0 or not self.table.selectedItems():
@@ -395,6 +410,8 @@ class CalibrationWindow(QMainWindow):
         self.goto_button.setEnabled(manual and ready and cell is not None)
         self.compare_cell.setEnabled(manual and ready and cell is not None)
         self.cell_to_xyz.setEnabled(manual and cell is not None)
+        self.compare_branches.setEnabled(manual and cell is not None)
+        self.tabs.setTabEnabled(self.tabs.indexOf(self.joint_view), self.report is not None)
         self.cell_xyz.setVisible(bool(cell))
         if not cell:
             if self.report:
@@ -422,6 +439,7 @@ class CalibrationWindow(QMainWindow):
         if info["blocked_transfers"]:
             blocked = info["blocked_transfers"]
             lines.append("Нет прямого пути в " + ", ".join(blocked[:6]) + ("…" if len(blocked) > 6 else ""))
+        active_branch = None
         if manual and ready:
             try:
                 commands = self.arm.plan_move_to(replace(point, z=self.config.travel_z), speed=self.speed.value())
@@ -431,6 +449,7 @@ class CalibrationWindow(QMainWindow):
             else:
                 if commands:
                     last = commands[-1]
+                    active_branch = last.branch
                     park = replace(self.arm.config.reference, z=round(self.config.travel_z, 3))
                     here = self.arm.position
                     through_park = (here.x, here.y) != (park.x, park.y) and any(
@@ -445,6 +464,8 @@ class CalibrationWindow(QMainWindow):
                     lines.append("Захват уже над клеткой.")
                     self.goto_button.setEnabled(False)
         self.cell_detail.setText("\n".join(lines))
+        if self.tabs.currentWidget() is self.joint_view:
+            self.joint_view.show_cell(self.config, self.calibration, view.selected, active_branch)
         self.goto_button.setToolTip(f"Перейти над {cell} на высоте переноса Z = {self.config.travel_z:g} мм")
 
     def _compare_cell(self):

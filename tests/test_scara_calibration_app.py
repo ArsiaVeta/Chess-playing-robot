@@ -644,6 +644,29 @@ def test_trial_picker_selects_cells_and_never_issues_commands(window):
     assert len(peer.commands) == before
 
 
+def test_joint_view_compares_both_solutions_and_selects_cells_without_usb(window):
+    window.config = replace(window.config, shoulder_limits=(-90, 90))
+    window._show_report(BoardCalibration(Point(270.5, -115, 0), Point(271, 115, 0), Point(39.5, -118, 0)))
+    connect_and_confirm(window)
+    window.tabs.setCurrentWidget(window.map_page)
+    peer = window.arm.transport.connection
+    before = len(peer.commands)
+    window._pick_cell(chess.H8)
+    window.compare_branches.click()
+    view = window.joint_view
+    QApplication.processEvents()
+    assert view.isVisible() and view.selector.currentText() == "h8"
+    (negative, left, _), (positive, right, _) = view.columns
+    assert "закрыт" in negative.text() and "предел" in left.pose.error
+    assert "выбрана" in positive.text() and not right.pose.error
+    assert left.pose.joint[0] < 0 < right.pose.joint[0]
+    QTest.mouseClick(right, Qt.MouseButton.LeftButton, pos=right.cells[chess.C3].boundingRect().center().toPoint())
+    assert view.selector.currentText() == window._selected_cell() == "c3"
+    view.selector.setCurrentText("e2")
+    assert left.square == right.square == chess.E2
+    assert len(peer.commands) == before
+
+
 def test_last_measurement_can_be_undone_without_erasing_file(window, tmp_path):
     window.profile_path = tmp_path / "workbench.local"
     path = tmp_path / "arm.json"
