@@ -75,10 +75,16 @@ class WorkbenchSettings:
     map_path: str = ""
     camera: CameraSettings = field(default_factory=CameraSettings)
     game: GameSettings = field(default_factory=GameSettings)
+    jog_speed: float | None = None
+    step_mm: float = 1.0
 
     def __post_init__(self):
         if not isinstance(self.map_path, str) or "\0" in self.map_path:
             raise ValueError("Неверный путь к карте руки")
+        if self.jog_speed is not None and (not finite_number(self.jog_speed) or not 5 <= self.jog_speed <= 250):
+            raise ValueError("Скорость подвода должна быть от 5 до 250 мм/с")
+        if not finite_number(self.step_mm) or not 0.001 <= self.step_mm <= 300:
+            raise ValueError("Шаг подвода должен быть от 0,001 до 300 мм")
 
     @classmethod
     def load(cls, root, path):
@@ -105,7 +111,8 @@ class WorkbenchSettings:
             game = data.get("game", {})
             game["engine"] = EngineConfig(**game.get("engine", {}))
             return cls(ScaraConfig(**arm), data.get("map_path", ""),
-                       CameraSettings(**data.get("camera", {})), GameSettings(**game))
+                       CameraSettings(**data.get("camera", {})), GameSettings(**game),
+                       data.get("jog_speed"), data.get("step_mm", 1.0))
 
         config = root / "config"
         local = config / "scara.local.toml"

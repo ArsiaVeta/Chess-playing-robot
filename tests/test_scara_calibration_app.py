@@ -443,3 +443,123 @@ def test_camera_panel_calibrates_from_photo_and_restores_its_profile(window, tmp
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args, **kwargs: (str(sample), "PNG"))
     window.camera.verify_button.click()
     assert "Занятых клеток: 1." in window.camera.status.text()
+
+
+def test_map_click_previews_both_joint_route_and_residual_without_motion(window):
+    window._show_report(BoardCalibration(Point(270.5, -115, 0), Point(271, 115, 0), Point(39.5, -118, 0)))
+    connect_and_confirm(window)
+    peer = window.arm.transport.connection
+    before = len(peer.commands)
+    view = window.board_map
+    QTest.mouseClick(view, Qt.MouseButton.LeftButton, pos=view.rect_for(chess.H8).center().toPoint())
+    assert window.table.currentRow() == chess.H8
+    assert "B1" in window.cell_detail.text() and "-1.0°" in window.cell_detail.text()
+    window.compare_cell.click()
+    assert "ΔX" in window.status.text() and "h8" in window.status.text()
+    window.cell_to_xyz.click()
+    assert window.absolute["x"].value() == 40
+    assert window.absolute["y"].value() == 112
+    assert window.absolute["z"].value() == window.config.travel_z
+    assert len(peer.commands) == before
+    window.goto_button.click()
+    wait_for(lambda: window.pending is None)
+    assert window.arm.position == Point(40, 112, 0)
+    assert not window.goto_button.isEnabled()
+
+
+def test_trial_picker_selects_cells_and_never_issues_commands(window):
+    connect_and_confirm(window)
+    window.sections.setCurrentIndex(1)
+    view = window.trial_board
+    peer = window.arm.transport.connection
+    before = len(peer.commands)
+    for square in (chess.B1, chess.C3):
+        QTest.mouseClick(view, Qt.MouseButton.LeftButton, pos=view.rect_for(square).center().toPoint())
+    assert (view.selected, view.target) == (chess.B1, chess.C3)
+    window.swap_trial.click()
+    assert (view.selected, view.target) == (chess.C3, chess.B1)
+    assert len(peer.commands) == before
+
+
+def test_last_measurement_can_be_undone_without_erasing_file(window, tmp_path):
+    path = tmp_path / "arm.json"
+    original = json.dumps({"version": 1, "anchors": {
+        "a1": {"x": 270.5, "y": -115, "z": 0}, "h1": {"x": 271, "y": 115, "z": 0},
+        "a8": {"x": 39.5, "y": -118, "z": 0}}})
+    path.write_text(original)
+    window._read_map(path)
+    connect_and_confirm(window)
+    window.mark_buttons["a8"].click()
+    assert not window.map_path and window.report is None
+    window.undo_mark.click()
+    assert window.map_path == str(path)
+    assert window.report["cells"]["h8"]["x"] == 40
+    window.new_map.click()
+    assert not window.anchors and window.table.rowCount() == 0
+    window.undo_mark.click()
+    assert window.calibration and path.read_text() == original
+
+
+def test_serial_history_validation_timeout_and_idle_disconnect(window):
+    connect_and_confirm(window)
+    window.sections.setCurrentIndex(4)
+    peer = window.arm.transport.connection
+    before = len(peer.commands)
+    for line in ("G4 T80", "G1 F10", "M106 T1", "G4 Tnan", "G1 X1 X2"):
+        window.serial_input.setText(line)
+        window.serial_send.click()
+        wait_for(lambda: window.pending is None)
+        assert not window.arm.faulted
+    assert len(peer.commands) == before
+    QTest.keyClick(window.serial_input, Qt.Key.Key_Up)
+    assert window.serial_input.text() == "G1 X1 X2"
+    assert len(peer.commands) == before
+    window.serial_shortcuts[0].click()
+    wait_for(lambda: window.pending is None)
+    assert peer.commands[-2] == "M114"
+    peer._response.extend(b"OFF\n")
+    wait_for(lambda: window.arm is None)
+    assert not window.moves[0].isEnabled() and peer.closed
+
+
+def test_cancel_connect_does_not_wait_for_usb_timeout(window, monkeypatch):
+    started = Event()
+
+    def opening(config, *, cancel, **kwargs):
+        started.set()
+        if cancel.wait(2):
+            raise OSError("cancelled")
+        raise AssertionError("connection was not cancelled")
+
+    monkeypatch.setattr(SerialTransport, "open", opening)
+    window.connect_button.click()
+    wait_for(started.is_set)
+    assert window.stop_button.isEnabled()
+    QTest.keyClick(window, Qt.Key.Key_Escape)
+    wait_for(lambda: window.pending is None)
+    assert window.arm is None and window.connect_button.isEnabled()
+    assert "отменено" in window.status.text()
+
+
+def test_jog_and_game_speed_are_independent_and_survive_reopening(window, tmp_path):
+    path = window.profile_path = tmp_path / "workbench.local"
+    connect_and_confirm(window)
+    window.speed_slider.setValue(35)
+    window.step.setValue(0.75)
+    window.settings_save.click()
+    saved = WorkbenchSettings.load(tmp_path, path)
+    assert (saved.jog_speed, saved.arm.speed, saved.step_mm) == (35, 50, 0.75)
+    assert window.arm.config.speed == 50
+    before = path.read_bytes()
+    reopened = CalibrationWindow(saved.arm, profile=saved, profile_path=path)
+    assert reopened.speed.value() == 35 and reopened.step.value() == 0.75
+    reopened.close()
+    assert path.read_bytes() == before
+
+
+def test_rejected_servo_edit_is_rolled_back(window):
+    window.angles["grip_angle"].setValue(85)
+    window.angles["open_angle"].setValue(85)
+    assert window.config.open_angle is None
+    assert window.angles["open_angle"].value() == -1
+    assert "отличаться" in window.status.text()

@@ -2,17 +2,20 @@
 
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import replace
-from math import degrees
+from datetime import datetime
+from math import degrees, hypot, isfinite
+from threading import Event
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import sys
 
 import chess
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer
+from PySide6.QtGui import QFontDatabase, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QGridLayout, QGroupBox,
     QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
-    QPushButton, QSlider, QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from serial.tools import list_ports
 
@@ -26,6 +29,7 @@ from src.robot.scara_geometry import joint_angles
 from src.robot.serial_transport import SerialTransport
 from src.robot.workbench_controls import ArmSettings, GamePanel, HeightSettings, PIECE_NAMES, attach_button
 from src.robot.workbench_settings import WorkbenchSettings
+from src.robot.workbench_ui import BoardView, HistoryLine, apply_theme, set_badge
 from src.vision.camera_panel import CameraPanel
 
 
@@ -52,7 +56,9 @@ class CalibrationWindow(QMainWindow):
     def __init__(self, config, *, profile=None, profile_path=None):
         super().__init__()
         self.setWindowTitle("SCARA · шахматный робот")
-        self.resize(1060, 675)
+        apply_theme(self)
+        available = self.screen().availableGeometry()
+        self.resize(min(1200, available.width() - 24), min(825, available.height() - 56))
         self.config = config
         profile = profile or WorkbenchSettings(arm=config)
         self.profile_path = profile_path
@@ -70,16 +76,49 @@ class CalibrationWindow(QMainWindow):
         self.on_complete = None
         self.disconnecting = False
         self.closing = False
+        self.connect_cancel = None
+        self._mark_history = []
+        self._map_dirty = False
+        self._profile_error = ""
+        self._last_trial_pose = None
 
         content = QWidget()
+        content.setObjectName("shell")
         layout = QVBoxLayout(content)
+        layout.setContentsMargins(15, 10, 15, 12)
+        layout.setSpacing(7)
+        header = QHBoxLayout()
+        brand = QLabel("SCARA")
+        brand.setObjectName("brand")
+        header.addWidget(brand)
+        self.connection_badge, self.reference_badge, self.map_badge = QLabel(), QLabel(), QLabel()
+        for badge in (self.connection_badge, self.reference_badge, self.map_badge):
+            header.addWidget(badge)
+        header.addStretch()
+        self.activity = QProgressBar()
+        self.activity.setRange(0, 0)
+        self.activity.setTextVisible(False)
+        self.activity.setFixedSize(100, 5)
+        header.addWidget(self.activity)
+        self.profile_hint = QLabel()
+        self.profile_hint.setObjectName("muted")
+        self.profile_hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.profile_hint.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        header.addWidget(self.profile_hint, 3)
+        layout.addLayout(header)
         self.setCentralWidget(content)
         layout.addLayout(self._connection_controls())
         self.status = QLabel("Выберите USB-порт и подключите руку.")
+        self.status.setObjectName("status")
         self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout.addWidget(self.status)
 
         self.sections = QTabWidget()
+        self.sections.setObjectName("pages")
+        self.sections.tabBar().setDrawBase(False)
         arm_page = QWidget()
         columns = QHBoxLayout(arm_page)
         left = QVBoxLayout()
@@ -95,7 +134,19 @@ class CalibrationWindow(QMainWindow):
         self.game_panel = GamePanel(profile.game, self._start_game, self._play_turn, self._finish_game)
         self.sections.addTab(self.game_panel, "Игра")
         self.sections.addTab(self._console_controls(), "Сериал")
-        layout.addWidget(self.sections, 1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.sections)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        layout.addWidget(scroll, 1)
+        self.step.setValue(profile.step_mm)
+        self.step.editingFinished.connect(self._save_profile)
+        self.step_slider.sliderReleased.connect(self._save_profile)
+        self.stop_shortcut = QShortcut(QKeySequence("Esc"), self)
+        self.stop_shortcut.setAutoRepeat(False)
+        self.stop_shortcut.activated.connect(self.stop_button.click)
+        self.speed.setValue(profile.jog_speed or self.config.speed)
+        self.sections.currentChanged.connect(self._refresh)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll)
@@ -113,7 +164,8 @@ class CalibrationWindow(QMainWindow):
         self.port = QComboBox()
         self.port.setEditable(True)
         self.port.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.port.setMinimumContentsLength(19)
+        self.port.setMinimumContentsLength(12)
+        self.port.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.port.setAccessibleName("USB-порт")
         self.port.lineEdit().setPlaceholderText("USB-порт Arduino")
         self.scan = QPushButton("Найти порты")
@@ -122,20 +174,26 @@ class CalibrationWindow(QMainWindow):
         self.settings.clicked.connect(self._edit_settings)
         self.connect_button = QPushButton("Подключить")
         self.connect_button.clicked.connect(self._connect)
+        self.connect_button.setProperty("role", "primary")
         row.addWidget(self.port, 1)
         row.addWidget(self.scan)
         row.addWidget(self.settings)
         self.height_settings = attach_button(row, "Высоты Z…", self._edit_heights)
         row.addWidget(self.connect_button)
-        self.stop_button = attach_button(row, "Стоп / отключить", self._disconnect)
+        self.stop_button = attach_button(row, "Стоп  ·  Esc", self._disconnect)
+        self.stop_button.setProperty("role", "stop")
+        self.stop_button.setToolTip("Остановить и снять удержание всех осей. Обеспечьте опору Z.")
         return row
 
     def _motion_controls(self):
         group = QGroupBox("Ручной подвод")
         layout = QVBoxLayout(group)
         self.xyz = QLabel("X —     Y —     Z —")
+        self.xyz.setObjectName("readout")
+        self.xyz.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.xyz)
         self.z_direction = QLabel()
+        self.z_direction.setObjectName("muted")
         layout.addWidget(self.z_direction)
         self.joint_position = QLabel("Ветвь —     Плечо —     Локоть —")
         self.joint_position.setToolTip("Расчётные углы от вытянутого референса.")
@@ -158,6 +216,16 @@ class CalibrationWindow(QMainWindow):
         self.speed.setSingleStep(5)
         self.speed.setAccessibleName("Скорость ручного подвода")
         fields.addWidget(QLabel("Скорость"), 1, 0)
+        self.speed_slider = QSlider(Qt.Orientation.Horizontal)
+        self.speed_slider.setRange(5, 250)
+        self.speed_slider.setValue(round(self.speed.value()))
+        self.speed_slider.setAccessibleName("Скорость, мм/с")
+        self.speed_slider.valueChanged.connect(self.speed.setValue)
+        self.speed.valueChanged.connect(self._speed_changed)
+        self.speed.setToolTip("Скорость подвода и пробного хода. Скорость партии задаётся в «Рука и фигуры».")
+        self.speed.editingFinished.connect(self._save_profile)
+        self.speed_slider.sliderReleased.connect(self._save_profile)
+        fields.addWidget(self.speed_slider, 1, 1)
         fields.addWidget(self.speed, 1, 2)
         self.jog_branch = QComboBox()
         self.jog_branch.addItem("Авто", None)
@@ -183,7 +251,8 @@ class CalibrationWindow(QMainWindow):
                 pair.setSpacing(2)
                 for sign, symbol in ((-1, "−"), (1, "+")):
                     button = QPushButton(symbol)
-                    button.setMinimumWidth(28)
+                    button.setMinimumWidth(29)
+                    button.setProperty("role", "step" if distance is None else "jog")
                     description = f"{axis.upper()}{symbol} {label.lower()}"
                     button.setAccessibleName(description)
                     button.setToolTip(description)
@@ -197,8 +266,13 @@ class CalibrationWindow(QMainWindow):
         layout.addLayout(jogs)
         self.reference_button = QPushButton("Подтвердить позу и включить")
         self.reference_button.clicked.connect(self._initialize)
+        self.reference_button.setProperty("role", "primary")
         layout.addWidget(self.reference_button)
         return group
+
+    def _speed_changed(self, speed):
+        with QSignalBlocker(self.speed_slider):
+            self.speed_slider.setValue(round(speed))
 
     def _select_step(self, index):
         self.step.setValue(JOG_STEPS[index])
@@ -221,6 +295,10 @@ class CalibrationWindow(QMainWindow):
             self.mark_values[cell] = label
             layout.addWidget(button, row, 0)
             layout.addWidget(label, row, 1)
+        under = QHBoxLayout()
+        self.undo_mark = attach_button(under, "Отменить замер", self._undo_mark)
+        self.new_map = attach_button(under, "Новая карта", self._new_map)
+        layout.addLayout(under, 3, 0, 1, 2)
         return group
 
     def _report_controls(self):
@@ -228,23 +306,57 @@ class CalibrationWindow(QMainWindow):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
         self.tabs = QTabWidget()
+        self.map_page = QWidget()
+        self.map_page.setObjectName("card")
+        map_layout = QHBoxLayout(self.map_page)
+        self.board_map = BoardView(coordinates=True)
+        self.board_map.picked.connect(self._pick_cell)
+        map_layout.addWidget(self.board_map, 4)
+        detail = QVBoxLayout()
+        self.cell_name = QLabel()
+        self.cell_name.setWordWrap(True)
+        self.cell_name.setObjectName("title")
+        detail.addWidget(self.cell_name)
+        self.cell_xyz = QLabel()
+        self.cell_xyz.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.cell_xyz.setObjectName("readout")
+        detail.addWidget(self.cell_xyz)
+        self.cell_detail = QLabel()
+        self.cell_detail.setWordWrap(True)
+        self.cell_detail.setTextFormat(Qt.TextFormat.PlainText)
+        detail.addWidget(self.cell_detail)
+        self.compare_cell = attach_button(detail, "Сверить точку", self._compare_cell)
+        self.compare_cell.setToolTip("Подведите захват вручную к центру и сравните текущие XYZ с картой")
+        self.cell_to_xyz = attach_button(detail, "Взять XY в «XYZ»", self._cell_to_xyz)
+        self.cell_to_xyz.setToolTip("Заполнить поля XYZ на высоте переноса без движения руки")
+        detail.addStretch()
+        legend = QLabel("Точки — замеры\nКрасный — есть ошибки\nЖёлтый — доступны не все переносы")
+        legend.setWordWrap(True)
+        legend.setObjectName("muted")
+        detail.addWidget(legend)
+        map_layout.addLayout(detail, 2)
+        self.tabs.addTab(self.map_page, "Доска")
         self.table = QTableWidget(0, 4)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.setAlternatingRowColors(True)
         self.table.setHorizontalHeaderLabels(("Клетка", "X, мм", "Y, мм", "Z указателя, мм"))
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.verticalHeader().hide()
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.itemSelectionChanged.connect(self._refresh)
-        self.tabs.addTab(self.table, "Карта доски")
+        self.tabs.addTab(self.table, "Координаты")
         self.routes = QPlainTextEdit()
         self.routes.setReadOnly(True)
         self.tabs.addTab(self.routes, "Траектории")
-        self.tabs.addTab(self._absolute_controls(), "XYZ и захват")
+        self.xyz_page = self._absolute_controls()
+        self.tabs.addTab(self.xyz_page, "XYZ и захват")
         layout.addWidget(self.tabs)
         actions = QHBoxLayout()
         self.load_button = attach_button(actions, "Открыть карту…", self._load_map)
-        self.goto_button = attach_button(actions, "Над выбранной клеткой", self._goto_cell)
-        self.check_button = QPushButton("Рассчитать и проверить")
+        self.goto_button = attach_button(actions, "Над клеткой", self._goto_cell)
+        self.goto_button.setProperty("role", "primary")
+        self.check_button = QPushButton("Проверить карту")
         self.check_button.clicked.connect(self._calculate)
         self.save_button = QPushButton("Сохранить карту…")
         self.save_button.clicked.connect(self._save)
@@ -253,6 +365,104 @@ class CalibrationWindow(QMainWindow):
         actions.addWidget(self.save_button)
         layout.addLayout(actions)
         return panel
+
+    def _pick_cell(self, square):
+        if self.report is None:
+            self.status.setText("Сначала запишите a1, h1, a8 и проверьте карту или откройте готовую.")
+            return
+        self.table.selectRow(square)
+
+    def _selected_cell(self):
+        row = self.table.currentRow()
+        if self.report is None or row < 0 or not self.table.selectedItems():
+            return None
+        return chess.square_name(row)
+
+    def _render_map(self, manual, ready):
+        cell = self._selected_cell()
+        view = self.board_map
+        view.selected = chess.parse_square(cell) if cell else None
+        view.anchors = {chess.parse_square(name) for name in self.anchors}
+        view.update()
+        self.goto_button.setText(f"Над {cell}" if cell else "Над клеткой")
+        self.goto_button.setEnabled(manual and ready and cell is not None)
+        self.compare_cell.setEnabled(manual and ready and cell is not None)
+        self.cell_to_xyz.setEnabled(manual and cell is not None)
+        self.cell_xyz.setVisible(bool(cell))
+        if not cell:
+            if self.report:
+                checks = self.report["checks"]
+                self.cell_name.setText(f'{checks["reachable_cells"]} из 64 клеток')
+                self.cell_detail.setText(
+                    f'Прямых переносов проверено {checks["checked_pairs"]}. '
+                    'Выберите клетку, чтобы увидеть координаты и доступные ветви локтя.'
+                )
+            else:
+                self.cell_name.setText(f"Замеры  {len(self.anchors)} / 3")
+                self.cell_detail.setText(
+                    "Подведите захват к центрам a1, h1 и a8 на одинаковой высоте. Запишите точки "
+                    "и нажмите «Проверить карту». Касаться доски не нужно."
+                )
+            return
+        point = Point(**self.report["cells"][cell])
+        info = self.report["diagnostics"][cell]
+        self.cell_name.setText(f"Клетка  {cell}")
+        self.cell_xyz.setText(f"X   {point.x:.3f}\nY   {point.y:.3f}\nZ   {point.z:.3f}")
+        branches = " и ".join(f"B{branch}" for branch in info["branches"])
+        lines = [f"Перенос на Z = {self.config.travel_z:g} мм", f"Из референса  {branches or 'нет пути'}"]
+        if info["issues"]:
+            lines.append(info["issues"][0])
+        if info["blocked_transfers"]:
+            blocked = info["blocked_transfers"]
+            lines.append("Нет прямого пути в " + ", ".join(blocked[:6]) + ("…" if len(blocked) > 6 else ""))
+        if manual and ready:
+            try:
+                commands = self.arm.plan_move_to(replace(point, z=self.config.travel_z), speed=self.speed.value())
+            except ValueError as error:
+                lines.append(f"Путь недоступен. {error}")
+                self.goto_button.setEnabled(False)
+            else:
+                if commands:
+                    last = commands[-1]
+                    park = replace(self.arm.config.reference, z=round(self.config.travel_z, 3))
+                    via = "через референс" if any(c.position == park for c in commands[:-1]) else "напрямую"
+                    lines.append(f"Сейчас {via} · B{last.branch}\\nПлечо {degrees(last.shoulder):+.1f}°")
+                else:
+                    lines.append("Захват уже над клеткой.")
+                    self.goto_button.setEnabled(False)
+        self.cell_detail.setText("\n".join(lines))
+        self.goto_button.setToolTip(f"Перейти над {cell} на высоте переноса Z = {self.config.travel_z:g} мм")
+
+    def _compare_cell(self):
+        cell = self._selected_cell()
+        if cell and self.arm and self.arm.ready:
+            target = Point(**self.report["cells"][cell])
+            here = self.arm.position
+            dx, dy, dz = here.x - target.x, here.y - target.y, here.z - target.z
+            self.status.setText(f"{cell} · текущая точка минус карта. ΔX {dx:+.2f}  ΔY {dy:+.2f}  "
+                                f"ΔZ {dz:+.2f} мм. Отклонение в плоскости {hypot(dx, dy):.2f} мм.")
+
+    def _cell_to_xyz(self):
+        cell = self._selected_cell()
+        if cell:
+            point = self.report["cells"][cell]
+            for key, field in self.absolute.items():
+                field.setValue(self.config.travel_z if key == "z" else point[key])
+            self.tabs.setCurrentWidget(self.xyz_page)
+            self.status.setText(f"Подставлены XY клетки {cell} и Z переноса. Рука остаётся на месте.")
+
+    def _pick_trial(self, square):
+        field = self.trial_target if self._picking_target else self.trial_source
+        self._picking_target = not self._picking_target
+        field.setCurrentIndex(field.findData(square))
+        self._refresh()
+
+    def _swap_trial(self):
+        start, end = self.trial_source.currentIndex(), self.trial_target.currentIndex()
+        self._picking_target = False
+        with QSignalBlocker(self.trial_source):
+            self.trial_source.setCurrentIndex(end)
+        self.trial_target.setCurrentIndex(start)
 
     def _trial_controls(self):
         panel = QWidget()
@@ -289,18 +499,38 @@ class CalibrationWindow(QMainWindow):
         self.trial_hint.setWordWrap(True)
         layout.addWidget(self.trial_hint)
         self.trial_steps = QTableWidget(0, 4)
+        self.trial_steps.setAlternatingRowColors(True)
         self.trial_steps.setHorizontalHeaderLabels(("Этап", "Цель, мм / команда", "Ветвь", "Подтверждение"))
         header = self.trial_steps.horizontalHeader()
         for column in (0, 2, 3):
             header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.trial_steps.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        layout.addWidget(self.trial_steps, 1)
+        selection = QHBoxLayout()
+        self.trial_board = BoardView()
+        self.trial_board.picked.connect(self._pick_trial)
+        self.trial_board.setAccessibleName("Выбор начальной и конечной клетки")
+        self._picking_target = False
+        trial_left = QVBoxLayout()
+        self.trial_select = QLabel()
+        self.trial_select.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        trial_left.addWidget(self.trial_select)
+        trial_left.addWidget(self.trial_board, 1)
+        selection.addLayout(trial_left, 2)
+        selection.addWidget(self.trial_steps, 3)
+        layout.addLayout(selection, 1)
+        self.trial_progress = QProgressBar()
+        self.trial_progress.setTextVisible(False)
+        self.trial_progress.setFixedHeight(5)
+        self.trial_progress.hide()
+        layout.addWidget(self.trial_progress)
 
         buttons = QHBoxLayout()
+        self.swap_trial = attach_button(buttons, "Поменять клетки местами", self._swap_trial)
         buttons.addStretch()
         self.trial_check = attach_button(buttons, "Проверить маршрут", self._check_trial)
         self.trial_run = attach_button(buttons, "Выполнить на руке…", self._run_trial)
+        self.trial_run.setProperty("role", "primary")
         layout.addLayout(buttons)
         for field in (self.trial_source, self.trial_target, self.trial_piece, self.trial_occupant, self.trial_slot):
             field.currentIndexChanged.connect(self._trial_input_changed)
@@ -322,6 +552,7 @@ class CalibrationWindow(QMainWindow):
         row = QHBoxLayout()
         self.copy_xyz = attach_button(row, "Взять текущую XYZ", self._copy_position)
         self.send_xyz = attach_button(row, "Перейти к XYZ", self._absolute_move)
+        self.send_xyz.setProperty("role", "primary")
         self.park = attach_button(row, "К референсу", self._park_arm)
         layout.addLayout(row)
         path_hint = QLabel("При смене X или Y рука идёт на высоте переноса, затем доводит Z до цели.")
@@ -337,6 +568,7 @@ class CalibrationWindow(QMainWindow):
             value = getattr(self.config, key)
             field.setValue(-1 if value is None else value)
             field.setAccessibleName(f"Угол: {label.lower()}")
+            field.setKeyboardTracking(False)
             field.valueChanged.connect(self._apply_angles)
             self.angles[key] = field
             row.addWidget(field)
@@ -353,8 +585,8 @@ class CalibrationWindow(QMainWindow):
         row.addWidget(self.piece_type)
         self.record_pick = attach_button(row, "Записать Z захвата", lambda: self._record_piece_z("grip_z"))
         self.record_release = attach_button(row, "Записать Z отпускания", lambda: self._record_piece_z("release_z"))
-        self.record_slot = attach_button(row, "Записать слот XY…", self._record_slot)
         layout.addLayout(row)
+        self.record_slot = attach_button(layout, "Записать текущую XY как слот…", self._record_slot)
         self.piece_hint = QLabel()
         self.piece_type.currentIndexChanged.connect(self._show_piece_z)
         layout.addWidget(self.piece_hint)
@@ -366,19 +598,53 @@ class CalibrationWindow(QMainWindow):
     def _console_controls(self):
         panel = QWidget()
         layout = QVBoxLayout(panel)
+        commands = QHBoxLayout()
+        self.serial_shortcuts = []
+        for label, command in (("Позиция  M114", "M114"), ("Прошивка  M115", "M115"), ("Ожидание  M400", "M400")):
+            button = attach_button(commands, label, lambda checked=False, cmd=command: self._quick_serial(cmd))
+            self.serial_shortcuts.append(button)
+        commands.addStretch()
+        attach_button(commands, "Сохранить журнал…", self._export_log)
+        layout.addLayout(commands)
         self.serial_log = QPlainTextEdit()
+        self.serial_log.setObjectName("console")
+        self.serial_log.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         self.serial_log.setReadOnly(True)
         self.serial_log.document().setMaximumBlockCount(2000)
         layout.addWidget(self.serial_log, 1)
         row = QHBoxLayout()
-        self.serial_input = QLineEdit()
-        self.serial_input.setPlaceholderText("Например G1 X200 Y50 Z0 F10")
+        self.serial_input = HistoryLine()
+        self.serial_input.setAccessibleName("Команда Arduino")
+        self.serial_input.setPlaceholderText("Одна команда · ↑ ↓ история")
+        self.serial_input.setToolTip("G0/G1 X Y Z F · G4 T · M3/M5 T · M106/M107 · M114/M115 · M400 · M18")
+        layout.addWidget(QLabel("G0/G1 — прямой ход по XYZ  ·  G4 T — пауза в секундах  ·  M3/M5 — захват  ·  M18 — снять удержание"))
         self.serial_input.returnPressed.connect(self._send_serial)
         row.addWidget(self.serial_input, 1)
         self.serial_send = attach_button(row, "Отправить", self._send_serial)
         attach_button(row, "Очистить", self.serial_log.clear)
         layout.addLayout(row)
         return panel
+
+    def _quick_serial(self, command):
+        draft = self.serial_input.text()
+        self.serial_input.setText(command)
+        self._send_serial()
+        self.serial_input.setText(draft)
+
+    def _export_log(self):
+        name, _ = QFileDialog.getSaveFileName(
+            self, "Сохранить журнал обмена", f"scara-{datetime.now():%Y%m%d-%H%M%S}.log", "Журнал (*.log *.txt)")
+        if not name:
+            return
+        try:
+            with Path(name).open("x", encoding="utf-8") as file:
+                file.write(self.serial_log.toPlainText() + "\n")
+        except FileExistsError:
+            self.status.setText("Файл журнала уже существует. Выберите другое имя.")
+        except OSError as error:
+            self.status.setText(f"Ошибка записи журнала. {error}")
+        else:
+            self.status.setText(f"Журнал сохранён в {name}")
 
     def _refresh_ports(self):
         current = self.port.currentText().strip()
@@ -394,9 +660,23 @@ class CalibrationWindow(QMainWindow):
         )
 
     def _refresh(self):
-        idle = self.pending is None
+        idle = self.pending is None and not self.closing
         connected = self.arm is not None
-        ready = connected and self.arm.ready and not self.arm.faulted and not self.disconnecting
+        live = (connected and not self.arm.faulted and not self.arm.transport.faulted
+                and not self.arm.transport.closed and not self.disconnecting)
+        ready = live and self.arm.ready
+        self.activity.setVisible(not idle)
+        set_badge(self.connection_badge, "USB подключён" if live else "USB отключён", live)
+        set_badge(self.reference_badge, "Референс задан" if ready else "Нет референса", ready)
+        if self.report:
+            count = self.report["checks"]["reachable_cells"]
+            label = f"Карта  {count}/64" + ("  ·  не сохранена" if self._map_dirty else "")
+        else:
+            label = f"Замеры  {len(self.anchors)}/3"
+        set_badge(self.map_badge, label, bool(self.report))
+        self.map_badge.setToolTip(self.map_path)
+        self.profile_hint.setText(self._profile_error or
+                                  f"Звенья {self.config.link1:g} / {self.config.link2:g} мм    ·    Z переноса {self.config.travel_z:g} мм")
         manual = idle and self.game is None
         setup = manual and not connected
         self.port.setEnabled(setup)
@@ -407,8 +687,11 @@ class CalibrationWindow(QMainWindow):
         self.connect_button.setEnabled(setup)
         self.reference_button.setVisible(connected and not self.arm.ready)
         self.reference_button.setEnabled(manual and connected and not self.arm.faulted)
-        self.stop_button.setEnabled(connected and not self.disconnecting)
-        for field in (self.step, self.step_slider, self.speed, self.copy_xyz, self.send_xyz, self.park,
+        self.stop_button.setEnabled((connected or self.connect_cancel is not None) and not self.disconnecting)
+        self.stop_shortcut.setEnabled(self.stop_button.isEnabled())
+        self.undo_mark.setEnabled(manual and bool(self._mark_history))
+        self.new_map.setEnabled(manual and bool(self.anchors))
+        for field in (self.step, self.step_slider, self.speed, self.speed_slider, self.copy_xyz, self.send_xyz, self.park,
                       self.record_pick, self.record_release, self.record_slot,
                       *self.absolute.values(), *self.moves, *self.quick_moves.values(),
                       *self.mark_buttons.values()):
@@ -436,12 +719,17 @@ class CalibrationWindow(QMainWindow):
         self.check_button.setEnabled(manual and len(self.anchors) == len(CALIBRATION_SQUARES))
         self.save_button.setEnabled(manual and self.report is not None)
         self.load_button.setEnabled(manual)
-        self.goto_button.setEnabled(manual and ready and self.report is not None and self.table.currentRow() >= 0)
-        self.serial_input.setEnabled(manual and connected)
-        self.serial_send.setEnabled(manual and connected)
+        self._render_map(manual, ready)
+        for shortcut in self.serial_shortcuts:
+            shortcut.setEnabled(manual and live)
+        self.serial_input.setEnabled(manual and live)
+        self.serial_send.setEnabled(manual and live)
         self.settings_save.setEnabled(manual and self.profile_path is not None)
         self.camera.set_locked(not manual)
         self.game_panel.refresh(self.game, idle and not self.game_closing)
+        if idle and self._last_trial_pose and (not ready or self._last_trial_pose != (self.arm.position, self.arm.branch)):
+            self.trial_steps.setRowCount(0)
+            self._last_trial_pose = None
         self._refresh_trial(manual, ready)
 
     def _refresh_trial(self, manual, ready):
@@ -471,6 +759,18 @@ class CalibrationWindow(QMainWindow):
         else:
             hint = f"Скорость {self.speed.value():g} мм/с из «Ручного подвода». Начало из текущей позы."
         self.trial_hint.setText(hint)
+        self.trial_board.setEnabled(manual)
+        self.swap_trial.setEnabled(manual)
+        source, target = self.trial_source.currentData(), self.trial_target.currentData()
+        self.trial_board.selected = source
+        self.trial_board.target = target
+        self.trial_board.pieces = {source: chess.Piece.from_symbol(self.trial_piece.currentData().upper())}
+        if capture:
+            self.trial_board.pieces[target] = chess.Piece.from_symbol(self.trial_occupant.currentData())
+        self.trial_board.update()
+        self.trial_select.setText("Выберите клетку назначения" if self._picking_target else "Выберите клетку отправления")
+        if not self.trial_steps.rowCount():
+            self.trial_progress.hide()
 
     def _trial_input_changed(self):
         self.trial_steps.setRowCount(0)
@@ -504,7 +804,9 @@ class CalibrationWindow(QMainWindow):
         except (ValueError, KeyError, RuntimeError) as error:
             self.status.setText(f"Пробный ход отклонён. {error}")
             return None
+        self.trial_progress.hide()
         self.trial_steps.setRowCount(len(commands))
+        self._last_trial_pose = (self.arm.position, self.arm.branch)
         for row, command in enumerate(commands):
             target = describe_point(command.position) if command.position is not None else command.wire
             branch = f"B{command.branch}" if command.branch is not None else ""
@@ -542,6 +844,10 @@ class CalibrationWindow(QMainWindow):
             self.trial_events.put(row)
             row += 1
 
+        self._last_trial_pose = None
+        self.trial_progress.setRange(0, self.trial_steps.rowCount())
+        self.trial_progress.setValue(0)
+        self.trial_progress.show()
         self.status.setText(f"Пробный ход {start} → {end} выполняется…")
         self._submit(lambda: arm.execute_trial(*request, speed=speed, on_command=confirmed),
                      lambda _: self.status.setText("Arduino подтвердила все этапы. Проверьте положение фигуры."))
@@ -555,6 +861,7 @@ class CalibrationWindow(QMainWindow):
             item = self.trial_steps.item(row, 3)
             if item is not None:
                 item.setText("Подтверждён")
+                self.trial_progress.setValue(row + 1)
                 self.trial_steps.scrollToItem(item)
 
     def _edit_settings(self):
@@ -562,8 +869,11 @@ class CalibrationWindow(QMainWindow):
         if dialog.exec() == QDialog.DialogCode.Accepted and dialog.config != self.config:
             links_changed = (dialog.config.link1, dialog.config.link2) != (self.config.link1, self.config.link2)
             self.config = dialog.config
+            self.trial_steps.setRowCount(0)
             if links_changed:
                 self._clear_marks()
+                self._mark_history.clear()
+                self._map_dirty = False
                 self.map_path = ""
             elif self.calibration is not None:
                 self._show_report(self.calibration)
@@ -600,18 +910,24 @@ class CalibrationWindow(QMainWindow):
         if self.profile_path is None:
             return False
         try:
-            profile = WorkbenchSettings(self.config, self.map_path, self.camera.settings, self.game_panel.settings())
+            profile = WorkbenchSettings(self.config, self.map_path, self.camera.settings,
+                                        self.game_panel.settings(), self.speed.value(), self.step.value())
             profile.save(self.profile_path, backup=True)
         except (OSError, ValueError) as error:
+            self._profile_error = "Не удалось сохранить профиль"
+            self.profile_hint.setText(self._profile_error)
             self.status.setText(f"Не удалось сохранить настройки: {error}")
             return False
+        self._profile_error = ""
         return True
 
     def _save_profile_button(self):
         if self._save_profile():
             self.status.setText("Рабочий профиль сохранён.")
 
-    def _submit(self, operation, on_complete):
+    def _submit(self, operation, on_complete, *, stopping=False):
+        if self.pending is not None and not stopping:
+            return
         self.pending = self.worker.submit(operation)
         self.on_complete = on_complete
         self._refresh()
@@ -627,24 +943,34 @@ class CalibrationWindow(QMainWindow):
                 direction, line = self.trace_events.get_nowait()
             except Empty:
                 break
-            self.serial_log.appendPlainText(f"{direction}  {line}")
+            self.serial_log.appendPlainText(f"{datetime.now():%H:%M:%S.%f}"[:-3] + f"  {direction}  {line}")
         completed = self.pending is not None and self.pending.done()
         self._update_trial_steps()
         if not completed:
             return
         future, complete = self.pending, self.on_complete
         self.pending = self.on_complete = None
+        connection = self.connect_cancel
+        self.connect_cancel = None
         try:
             result = future.result()
         except Exception as error:
-            if self.disconnecting:
+            if connection is not None and connection.is_set():
+                self.status.setText("Подключение отменено.")
+            elif self.disconnecting:
                 self._disconnected(None)
-            elif self.arm is not None and self.arm.faulted:
+            elif self.arm is not None and (self.arm.faulted or self.arm.transport.faulted or self.arm.transport.closed):
                 self._disconnect(reason=f"Ошибка связи: {error}.")
             else:
                 self.status.setText(f"Ошибка: {error}")
         else:
-            complete(result)
+            if connection is not None and connection.is_set():
+                self.arm = result
+                self._disconnect(reason="Подключение отменено.")
+            else:
+                complete(result)
+                if self.arm is not None and self.arm.transport.faulted and not self.disconnecting:
+                    self._disconnect(reason="Связь с Arduino потеряна.")
         self._refresh()
         if self.game_closing and self.game is not None and self.pending is None:
             self._finish_game()
@@ -667,11 +993,13 @@ class CalibrationWindow(QMainWindow):
         if confirmed != QMessageBox.StandardButton.Ok:
             return
 
+        cancel = self.connect_cancel = Event()
+
         def connect_arm():
             def trace(direction, line):
                 self.trace_events.put((direction, line))
 
-            transport = SerialTransport.open(config, write_timeout=min(1, config.timeout), trace=trace)
+            transport = SerialTransport.open(config, write_timeout=min(1, config.timeout), trace=trace, cancel=cancel)
             arm = ScaraArm(chess.Board(None), config, transport)
             try:
                 transport.command("M18")
@@ -732,11 +1060,17 @@ class CalibrationWindow(QMainWindow):
         try:
             self.config = replace(self.config, **angles)
         except ValueError as error:
+            for key, field in self.angles.items():
+                with QSignalBlocker(field):
+                    value = getattr(self.config, key)
+                    field.setValue(-1 if value is None else value)
             self.status.setText(str(error))
             return
         if self.arm is not None:
             self.arm.config = replace(self.arm.config, **angles)
+        self.trial_steps.setRowCount(0)
         self._save_profile()
+        self._refresh()
 
     def _show_piece_z(self):
         symbol = self.piece_type.currentData()
@@ -759,6 +1093,7 @@ class CalibrationWindow(QMainWindow):
         self._apply_heights(settings, f"Z фигуры «{PIECE_NAMES[symbol]}» записана.")
 
     def _record_slot(self):
+        arm = self.arm
         name, ok = QInputDialog.getText(self, "Записать слот", "Имя слота")
         if not ok or not name.strip():
             return
@@ -768,7 +1103,9 @@ class CalibrationWindow(QMainWindow):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
             return
-        position = self.arm.position
+        if self.arm is not arm or arm is None or self.pending is not None:
+            return
+        position = arm.position
         slots = self.config.slots | {name: (position.x, position.y)}
         try:
             self.config = replace(self.config, slots=slots)
@@ -778,6 +1115,8 @@ class CalibrationWindow(QMainWindow):
             return
         self._save_profile()
         self.status.setText(f"Слот «{name}» записан.")
+        self.trial_steps.setRowCount(0)
+        self._refresh()
 
     def _try_gripper(self, close):
         arm = self.arm
@@ -793,6 +1132,7 @@ class CalibrationWindow(QMainWindow):
         if not line:
             return
         arm = self.arm
+        self.serial_input.remember(line)
         default_speed = self.speed.value()
         if line in ("OFF", "M18"):
             self.serial_input.clear()
@@ -809,6 +1149,8 @@ class CalibrationWindow(QMainWindow):
                         raise ValueError("Используйте координаты X Y Z и скорость F")
                     values[axis.lower()] = float(arg[1:])
                 speed = values.pop("f", default_speed)
+                if not values or not all(isfinite(x) for x in values.values()):
+                    raise ValueError("Укажите хотя бы одну конечную координату X, Y или Z")
                 arm.jog(replace(arm.position, **values), speed=speed)
             elif command in ("M3", "M5"):
                 if len(args) > 1 or args and not args[0].startswith("T"):
@@ -823,7 +1165,14 @@ class CalibrationWindow(QMainWindow):
                 if not arm.transport.supports_scara_branch:
                     raise ValueError("Команда M114 доступна после обновления прошивки.")
                 arm.transport.command(line)
-            elif command in ("M106", "M107", "G4"):
+            elif command == "G4":
+                if len(args) != 1 or not args[0].startswith("T"):
+                    raise ValueError("Укажите длительность паузы в секундах, например G4 T0.5")
+                seconds = float(args[0][1:])
+                if not 0 <= seconds < min(2147483, arm.config.timeout - 0.1):
+                    raise ValueError("Пауза должна быть короче тайм-аута Arduino")
+                arm.transport.command(f"G4 T{seconds:.3f}")
+            elif line in ("M106", "M107"):
                 arm.transport.command(line)
             else:
                 raise ValueError("Доступны G0/G1, G4, M3/M5, M106/M107, M114/M115, M400 и M18. Референс задаётся в окне.")
@@ -832,6 +1181,10 @@ class CalibrationWindow(QMainWindow):
         self._submit(send, lambda _: self.status.setText("Команда подтверждена."))
 
     def _disconnect(self, checked=False, *, reason=""):
+        if self.connect_cancel is not None:
+            self.connect_cancel.set()
+            self.status.setText("Отмена подключения…")
+            return
         if self.arm is None or self.disconnecting:
             return
         arm, previous, game = self.arm, self.pending, self.game
@@ -857,7 +1210,7 @@ class CalibrationWindow(QMainWindow):
                     if session is not None:
                         session.close()
 
-        self._submit(stop, lambda _: self._disconnected(reason))
+        self._submit(stop, lambda _: self._disconnected(reason), stopping=True)
 
     def _disconnected(self, reason):
         self.arm = None
@@ -871,6 +1224,9 @@ class CalibrationWindow(QMainWindow):
     def _clear_report(self):
         self.report = None
         self.calibration = None
+        self.board_map.tips.clear()
+        self.board_map.unreachable.clear()
+        self.board_map.caution.clear()
         self.table.setRowCount(0)
         self.routes.clear()
         self.trial_steps.setRowCount(0)
@@ -881,7 +1237,33 @@ class CalibrationWindow(QMainWindow):
             label.setText("—")
         self._clear_report()
 
+    def _remember_marks(self):
+        self._mark_history = self._mark_history[-19:]
+        self._mark_history.append((dict(self.anchors), self.map_path, self.calibration, self._map_dirty))
+        self._map_dirty = True
+        self.map_path = ""
+
+    def _undo_mark(self):
+        if not self._mark_history:
+            return
+        self._clear_marks()
+        self.anchors, self.map_path, calibration, self._map_dirty = self._mark_history.pop()
+        for cell, point in self.anchors.items():
+            self.mark_values[cell].setText(describe_point(point))
+        if calibration:
+            self._show_report(calibration)
+        self.status.setText("Восстановлены предыдущие замеры.")
+        self._refresh()
+
+    def _new_map(self):
+        self._remember_marks()
+        self._clear_marks()
+        self.tabs.setCurrentWidget(self.map_page)
+        self.status.setText("Запишите центры трёх опорных клеток. Сохранённые файлы остаются на диске.")
+        self._refresh()
+
     def _mark(self, cell):
+        self._remember_marks()
         self.anchors[cell] = self.arm.position
         self.mark_values[cell].setText(describe_point(self.arm.position))
         self._clear_report()
@@ -903,14 +1285,22 @@ class CalibrationWindow(QMainWindow):
         self.trial_steps.setRowCount(0)
         cells = self.report["cells"]
         self.table.setRowCount(len(cells))
+        self.board_map.unreachable.clear()
+        self.board_map.caution.clear()
         for row, (name, point) in enumerate(cells.items()):
+            detail = self.report["diagnostics"][name]
+            self.board_map.tips[row] = f"{name}   {describe_point(Point(**point))} мм"
+            if detail["issues"]:
+                self.board_map.unreachable.add(row)
+            elif detail["blocked_transfers"]:
+                self.board_map.caution.add(row)
             for col, value in enumerate((name, *(f"{point[axis]:.3f}" for axis in "xyz"))):
                 self.table.setItem(row, col, QTableWidgetItem(value))
         summary = []
         print_checks(self.report, summary.append, issue_limit=None)
         self.routes.setPlainText("\n".join(summary))
         if select_tab:
-            self.tabs.setCurrentWidget(self.routes if self.report["checks"]["issues"] else self.table)
+            self.tabs.setCurrentWidget(self.routes if self.report["checks"]["issues"] else self.map_page)
 
     def _read_map(self, path, *, remember=True):
         try:
@@ -919,6 +1309,8 @@ class CalibrationWindow(QMainWindow):
         except (OSError, ValueError) as error:
             self.status.setText(f"Не удалось открыть карту: {error}")
             return
+        self._mark_history.clear()
+        self._map_dirty = False
         self.map_path = str(path)
         self.anchors = {cell: getattr(calibration, cell) for cell in CALIBRATION_SQUARES}
         for cell, point in self.anchors.items():
@@ -935,10 +1327,9 @@ class CalibrationWindow(QMainWindow):
             self._read_map(Path(path))
 
     def _goto_cell(self):
-        row = self.table.currentRow()
-        if row < 0:
+        cell = self._selected_cell()
+        if cell is None or self.arm is None:
             return
-        cell = self.table.item(row, 0).text()
         target = Point(**self.report["cells"][cell])
         arm, speed = self.arm, self.speed.value()
         self._submit(lambda: arm.move_above(target, speed=speed),
@@ -962,7 +1353,10 @@ class CalibrationWindow(QMainWindow):
             self.status.setText(f"Не удалось сохранить карту: {error}")
         else:
             self.map_path = str(output)
+            self._map_dirty = False
+            self._mark_history.clear()
             self._save_profile()
+            self._refresh()
             self.status.setText(f"Карта сохранена: {output}")
 
     def _start_game(self):
@@ -1032,7 +1426,7 @@ class CalibrationWindow(QMainWindow):
         if self.arm is not None or self.pending is not None or self.game is not None:
             self.closing = True
             event.ignore()
-            if self.arm is not None:
+            if self.arm is not None or self.connect_cancel is not None:
                 self._disconnect()
             else:
                 self._finish_game()

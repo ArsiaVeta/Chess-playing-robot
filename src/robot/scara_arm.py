@@ -174,11 +174,17 @@ class ScaraArm(Arm):
 
     def move_to(self, target, *, speed=None):
         """Validate a clearance-height approach and descent before sending any leg."""
+        return self._send_jog(self.plan_move_to(target, speed=speed))
+
+    def plan_move_to(self, target, *, speed=None):
+        """Return the same checked route for display without writing to USB."""
         speed = self.config.speed if speed is None else speed
         self._check_jog(speed)
         target = target.rounded()
         if (target.x, target.y) == (self.position.x, self.position.y):
-            return self.jog(target, speed=speed)
+            if target == self.position:
+                return []
+            return self._plan_route([((self.position, target, self.branch),)], speed, self.branch, self.shoulder)
         raised, destination = self._over(self.position), self._over(target)
         commands = []
         shoulder = self.shoulder
@@ -189,7 +195,8 @@ class ScaraArm(Arm):
         if destination != target:
             branch, shoulder = commands[-1].branch, commands[-1].shoulder
             commands.extend(self._plan_route([((destination, target, branch),)], speed, branch, shoulder))
-        return self._send_jog(commands)
+        self._require_branch_support(commands)
+        return commands
 
     def _route_above(self, raised, destination, speed, branch, shoulder, *, choose_branch=True):
         if raised == destination:
