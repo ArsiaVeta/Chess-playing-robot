@@ -123,6 +123,8 @@ def test_live_camera_rejects_previous_and_in_progress_reads(monkeypatch):
         for gate in release:
             gate.set()
         source.close()
+    with pytest.raises(OSError, match="закрыт"):
+        source.latest()
 
 
 

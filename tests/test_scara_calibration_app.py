@@ -1,5 +1,6 @@
 from dataclasses import replace
 import json
+from pathlib import Path
 from threading import Event
 from time import monotonic
 
@@ -512,6 +513,97 @@ def test_camera_panel_calibrates_from_photo_and_restores_its_profile(window, tmp
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args, **kwargs: (str(sample), "PNG"))
     window.camera.verify_button.click()
     assert "Занятых клеток: 1." in window.camera.status.text()
+    assert "Отличий от FEN" in window.camera.status.text()
+    window.camera._inspect_square(50, 750)
+    assert "a1" in window.camera.info.text() and "занята" in window.camera.info.text()
+    window.camera.grid.click()
+    assert window.camera._occupancy is None
+
+
+def test_camera_automatic_orientation_precise_edit_and_stale_profile_guard(window, tmp_path):
+    photo = tmp_path / "кадр.png"
+    tiles = np.indices((8, 8)).sum(axis=0) % 2
+    image = np.kron(224 - 202 * tiles, np.ones((60, 60))).astype(np.uint8)
+    photo.write_bytes(cv2.imencode(".png", np.pad(image, 60, constant_values=160))[1].tobytes())
+    window.profile_path = tmp_path / "settings.local"
+    panel = window.camera
+    panel.directory = tmp_path
+    window.sections.setCurrentWidget(panel)
+    panel._load_photo(photo)
+    panel.detect.click()
+    wait_for(lambda: panel._analysis is None)
+    assert len(panel.points) == 4 and panel.dirty
+    assert not panel.save.isEnabled() and not panel.verify_button.isEnabled()
+    # a1 on this photo is in the upper left.
+    panel._add_corner(60, 60)
+    assert panel.points[0] == pytest.approx((60, 60), abs=1.5)
+    assert panel.save.isEnabled()
+    panel.save.click()
+    panel.ensure_ready()
+    assert not panel.dirty and panel.settings.calibrated_index == 0
+    saved = panel.points.copy()
+    first = panel.settings.corners
+    QTest.keyClick(panel.original, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier)
+    assert panel.points[0][0] == pytest.approx(saved[0][0] + 5)
+    assert panel.dirty
+    window.game_panel.mode.setCurrentIndex(window.game_panel.mode.findData("camera"))
+    window.game_panel.start.click()
+    assert "сохраните правки" in window.status.text() and window.pending is None
+    panel.undo.click()
+    assert panel.points == saved and not panel.dirty
+    panel.rotate.click()
+    assert panel.points == saved[1:] + saved[:1]
+    panel.mirror.click()
+    assert panel.points[1] == saved[0]
+    panel.restore.click()
+    panel.ensure_ready()
+    assert np.allclose(panel.points, saved)
+    panel.index.setValue(2)
+    assert not panel.points and panel.photo is None
+    assert not panel.save.isEnabled() and panel.settings.calibrated_index == 0
+    with pytest.raises(ValueError, match="камеры"):
+        panel.ensure_ready()
+    panel.index.setValue(0)
+    panel.ensure_ready()
+    assert panel.settings.corners == first
+    Path(first).write_text("{}")
+    with pytest.raises(ValueError, match="изменились"):
+        panel.ensure_ready()
+
+
+def test_camera_job_rejects_broken_file_without_erasing_draft(window, tmp_path, monkeypatch):
+    broken = tmp_path / "пусто.jpg"
+    broken.touch()
+    photo = tmp_path / "original.png"
+    photo.write_bytes(cv2.imencode(".png", np.full((300, 400, 3), 140, dtype=np.uint8))[1].tobytes())
+    panel = window.camera
+    panel._load_photo(photo)
+    panel._add_corner(10, 290)
+    panel.detect.click()
+    wait_for(lambda: panel._analysis is None)
+    assert panel.points == [(10, 290)] and panel.dirty
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(broken), ""))
+    panel._open_photo()
+    assert "прочитать" in panel.status.text() and panel.points == [(10, 290)]
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Cancel)
+    panel.index.setValue(1)
+    assert panel.index.value() == panel.settings.index == 0
+    assert panel.points == [(10, 290)]
+
+
+def test_vision_options_are_applied_to_the_game_and_roundtrip(window, tmp_path):
+    from src.vision.camera_panel import VisionOptions
+    dialog = VisionOptions(window.camera.settings, window.camera)
+    dialog.offset[0].setValue(-0.15)
+    dialog.keep.setValue(0.82)
+    dialog.flags["align_frames"].setChecked(True)
+    dialog.accept()
+    assert dialog.settings.options["offset"] == (-0.15, 0)
+    assert dialog.settings.options["keep_unchanged_below"] == 0.82
+    assert dialog.settings.options["align_frames"]
+    profile = tmp_path / "camera.local"
+    WorkbenchSettings(camera=dialog.settings).save(profile)
+    assert WorkbenchSettings.load(tmp_path, profile).camera == dialog.settings
 
 
 def test_map_click_previews_both_joint_route_and_residual_without_motion(window):

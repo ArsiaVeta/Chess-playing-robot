@@ -112,8 +112,8 @@ def test_camera_promotion_can_be_selected_only_when_it_matches_the_latest_frame(
     assert game._detect(board, before, before, 0.9).status is DetectionStatus.INVALID
 
 
-@pytest.mark.parametrize("mode", ["camera", "robot"])
-def test_camera_game_verifies_human_and_robot_moves_from_fresh_board_frames(mode, tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode, confirm", [("camera", False), ("robot", False), ("robot", True)])
+def test_camera_game_verifies_human_and_robot_moves_from_fresh_board_frames(mode, confirm, tmp_path, monkeypatch):
     def frame(board):
         image = np.full((320, 320, 3), 145, dtype=np.uint8)
         if board is not None:
@@ -153,20 +153,30 @@ def test_camera_game_verifies_human_and_robot_moves_from_fresh_board_frames(mode
     arm.initialize(reference_confirmed=True)
     game = WorkbenchGame(GameSettings(mode=mode), CameraSettings(
         corners=str(corners), empty_photo=str(empty), min_confidence=0.5,
-    ), arm if mode == "robot" else None)
+    ), arm if mode == "robot" else None, confirm_moves=confirm)
     board = chess.Board()
     try:
         source.add(board)
         assert game.advance() is GameState.WAIT_HUMAN
         board.push_uci("e2e4")
         source.add(board)
+        if confirm:
+            before = list(peer.commands)
+            assert game.advance() is GameState.AWAIT_APPROVAL
+            assert "e7e5" in game.instructions[0]
+            source.add(chess.Board())
+            assert game.advance(approve_robot=True) is GameState.AWAIT_APPROVAL
+            assert game.controller.problem_squares == {"e2", "e4"}
+            assert peer.commands == before
+            source.add(board)
         board.push_uci("e7e5")
         source.add(board)
         if mode == "camera":
             assert game.advance() is GameState.VERIFY_ROBOT
             assert [move.uci() for move in game.game.history] == ["e2e4"]
-        assert game.advance() is GameState.WAIT_HUMAN
+        assert game.advance(approve_robot=confirm) is GameState.WAIT_HUMAN
         assert game.game.board.fen() == board.fen()
+        assert not game.instructions
         with pytest.raises(ValueError):
             game.undo_turn()
         if mode == "robot":

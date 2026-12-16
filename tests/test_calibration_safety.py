@@ -80,6 +80,8 @@ def test_bad_mechanical_data_rejected_as_input_error(values):
 @pytest.mark.parametrize("options", [
     {"stable_frames": 1}, {"consensus_agreement": 0.5}, {"consensus_seconds": 5},
     {"consensus_seconds": math.nan}, {"transition_threshold": 21}, {"fit_start": "false"},
+    {"offset": None}, {"offset": [True, 0]}, {"offset": [0.21, 0]}, {"obstruction_area": 0},
+    {"keep_unchanged_below": 0.1}, {"unknown": 42},
 ])
 def test_camera_profile_rejects_unusable_parameters(options):
     with pytest.raises(ValueError):

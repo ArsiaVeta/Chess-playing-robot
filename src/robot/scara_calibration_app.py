@@ -129,7 +129,8 @@ class CalibrationWindow(QMainWindow):
         columns.addWidget(self._report_controls(), 2)
         self.sections.addTab(arm_page, "Рука и карта")
         self.sections.addTab(self._trial_controls(), "Пробный ход")
-        self.camera = CameraPanel(profile.camera, PROJECT / "data", self._save_profile)
+        self.camera = CameraPanel(profile.camera, PROJECT / "data", self._save_profile, executor=self.worker,
+                                  fen=lambda: self.game_panel.fen.text().strip() or chess.STARTING_FEN)
         self.sections.addTab(self.camera, "Камера")
         self.game_panel = GamePanel(profile.game, self._start_game, self._play_turn, self._finish_game)
         self.game_panel.status_changed.connect(self.status.setText)
@@ -1370,6 +1371,8 @@ class CalibrationWindow(QMainWindow):
         try:
             settings = self.game_panel.settings()
             confirm_moves = self.game_panel.confirm_moves.isChecked()
+            if settings.mode != "screen":
+                self.camera.ensure_ready()
             if settings.mode == "robot":
                 if arm is None or not arm.ready:
                     raise ValueError("Подключите реальную руку и подтвердите исходную позу")

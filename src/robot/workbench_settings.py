@@ -34,6 +34,27 @@ class CameraSettings:
         if not finite_number(self.timeout) or self.timeout <= 0 or not isinstance(self.options, dict):
             raise ValueError("Проверьте тайм-аут и настройки камеры")
         opts = self.options
+        supported = {
+            "align_frames", "compensate_lighting", "enhance_dark_contrast", "fit_start",
+            "occupancy_threshold", "motion_threshold", "transition_threshold", "replacement_threshold",
+            "stable_frames", "consensus_seconds", "consensus_agreement", "offset", "obstruction_area",
+            "keep_unchanged_below",
+        }
+        unknown = set(opts) - supported
+        if unknown:
+            raise ValueError(f"Неизвестные параметры камеры {', '.join(sorted(map(str, unknown)))}")
+        offset = opts.get("offset", (0, 0))
+        if (not isinstance(offset, (list, tuple)) or len(offset) != 2 or
+                any(not finite_number(n) or abs(n) > 0.2 for n in offset)):
+            raise ValueError("Смещение зоны анализа должно быть в пределах ±0,2 клетки")
+        if "offset" in opts:
+            object.__setattr__(self, "options", opts | {"offset": tuple(offset)})
+        area = opts.get("obstruction_area", 2.75)
+        if not finite_number(area) or not 0 < area <= 64:
+            raise ValueError("Площадь перекрытия должна быть больше 0 и не больше 64 клеток")
+        below = opts.get("keep_unchanged_below")
+        if below is not None and (not finite_number(below) or not 0.5 <= below <= 1):
+            raise ValueError("Порог сохранения занятости должен быть от 0,5 до 1")
         for key in ("align_frames", "compensate_lighting", "enhance_dark_contrast", "fit_start"):
             if type(opts.get(key, False)) is not bool:
                 raise ValueError(f"Недопустимый переключатель камеры {key}")
