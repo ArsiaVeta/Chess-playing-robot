@@ -3,7 +3,15 @@ import math
 import cv2
 import numpy as np
 
+from src.common.squares import ALL_SQUARES
 from src.vision.board_transform import split_cells
+
+
+def _regions(image, mask):
+    """Select the same region from all 64 equal cells, in a1 through h8 order."""
+    cell = image.shape[0] // 8
+    cells = image.reshape(8, cell, 8, cell, *image.shape[2:]).swapaxes(1, 2)[::-1]
+    return cells[:, :, mask]
 
 
 class CellComparator:
@@ -17,18 +25,23 @@ class CellComparator:
         self._shape = reference.shape
         self._compensate_lighting = compensate_lighting
         self._reference = self._prepare(reference)
+        self._regular = self._reference.shape[0] % 8 == 0
         self._masks = {}
-        self._background_masks = {}
         radius = 0.32 if compensate_lighting else 0.3
-        for square, cell in split_cells(self._reference, margin=0).items():
-            height, width = cell.shape[:2]
+        for cell in split_cells(self._reference, margin=0).values():
+            height, width = shape = cell.shape[:2]
+            if shape in self._masks:
+                continue
             y, x = np.ogrid[:height, :width]
             dx = (x + 0.5) / width - 0.5
             dy = (y + 0.5) / height - 0.5
-            self._masks[square] = (dx - offset[0])**2 + (dy - offset[1])**2 <= radius**2
+            self._masks[shape] = (dx - offset[0])**2 + (dy - offset[1])**2 <= radius**2
             if compensate_lighting:
                 distance = np.maximum(abs(dx), abs(dy))
-                self._background_masks[square] = (distance >= 0.2) & (distance <= 0.37)
+                self._background = (distance >= 0.2) & (distance <= 0.37)
+            if self._regular:
+                self._mask = self._masks[shape]
+                break
 
     def _prepare(self, board: np.ndarray) -> np.ndarray:
         if self._compensate_lighting:
@@ -42,19 +55,23 @@ class CellComparator:
             raise ValueError("Размер выпрямленного кадра не совпадает с размером эталона")
 
         prepared = self._prepare(board)
-        if not self._compensate_lighting:
-            difference = cv2.absdiff(prepared, self._reference).mean(axis=2)
-            return {
-                square: float(np.median(cell[self._masks[square]]))
-                for square, cell in split_cells(difference, margin=0).items()
-            }
-
-        scores = {}
-        for square, delta in split_cells(prepared - self._reference, margin=0).items():
-            background_shift = np.median(delta[self._background_masks[square]], axis=0)
-            region = delta[self._masks[square]] - 0.75 * background_shift
-            scores[square] = float(np.percentile(abs(region).mean(axis=1), 75))
-        return scores
+        if self._compensate_lighting:
+            delta = prepared - self._reference
+            background = np.median(_regions(delta, self._background), axis=2, keepdims=True)
+            region = _regions(delta, self._mask) - 0.75 * background
+            scores = np.percentile(abs(region).mean(axis=3), 75, axis=2)
+        else:
+            diff = cv2.absdiff(prepared, self._reference)
+            # Only the selected pixels need conversion to floating point.
+            totals = np.add(diff[:, :, 0], diff[:, :, 1], dtype=np.uint16)
+            totals += diff[:, :, 2]
+            if not self._regular:
+                return {
+                    square: float(np.median(cell[self._masks[cell.shape]] / 3.0))
+                    for square, cell in split_cells(totals, margin=0).items()
+                }
+            scores = np.median(_regions(totals, self._mask) / 3.0, axis=2)
+        return dict(zip(ALL_SQUARES, scores.ravel().tolist()))
 
 
 def _check_board(board: np.ndarray) -> None:

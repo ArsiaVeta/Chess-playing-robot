@@ -1,3 +1,5 @@
+import json
+
 import cv2
 import numpy as np
 import pytest
@@ -131,3 +133,23 @@ def test_calibration_round_trip(tmp_path):
 def test_missing_calibration_file(tmp_path):
     with pytest.raises(FileNotFoundError, match="calibrate"):
         load_calibration(tmp_path / "nope.json")
+
+
+@pytest.mark.parametrize("value", [None, [], {"corners": None}, {"image_size": [0, 800]},
+                                   {"image_size": [True, 800]}, {"image_size": ["1000", 800]},
+                                   {"image_size": [700, 800]}, {"corners": [[{}, 1]] * 4}])
+def test_malformed_calibration_is_reported_as_input_error(tmp_path, value):
+    base = {"corner_order": ["a1", "h1", "h8", "a8"], "image_size": [1000, 800], "corners": WHITE_SIDE}
+    path = tmp_path / "углы.json"
+    path.write_text(json.dumps(base | value if isinstance(value, dict) else value), encoding="utf-8-sig")
+    with pytest.raises(ValueError):
+        load_calibration(path)
+
+
+def test_bad_corners_do_not_replace_valid_calibration(tmp_path):
+    path = tmp_path / "board.json"
+    save_calibration(FLAT_CORNERS, (FLAT, FLAT), path)
+    original = path.read_bytes()
+    with pytest.raises(ValueError, match="границы"):
+        save_calibration(FLAT_CORNERS - 1, (FLAT, FLAT), path)
+    assert path.read_bytes() == original

@@ -2,10 +2,12 @@ import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from time import time
+from time import monotonic, time
 
 import cv2
 import numpy as np
+
+from src.vision.board_transform import read_image
 
 
 @dataclass(frozen=True, eq=False)
@@ -13,6 +15,7 @@ class Frame:
     image: np.ndarray
     frame_id: int
     timestamp: float
+    acquired_at: float | None = None
 
 
 class FrameSource(ABC):
@@ -28,7 +31,7 @@ class FrameSource(ABC):
         if image is None:
             return None
 
-        frame = Frame(image, self._next_id, time())
+        frame = Frame(image, self._next_id, time(), monotonic())
         self._next_id += 1
         return frame
 
@@ -71,11 +74,7 @@ class ImageFolderSource(FrameSource):
         if path is None:
             return None
 
-        data = np.frombuffer(path.read_bytes(), dtype=np.uint8)
-        image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
-        if image is None:
-            raise OSError(f"Не удалось прочитать снимок: {path}")
-        return image
+        return read_image(path)
 
 
 class _CaptureSource(FrameSource):

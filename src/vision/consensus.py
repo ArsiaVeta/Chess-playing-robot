@@ -21,10 +21,18 @@ class BoardConsensus:
         self._samples.clear()
 
     def accept(self, timestamp: float, occupied: Mapping[str, bool]) -> bool:
+        if not math.isfinite(timestamp):
+            raise ValueError("Время кадра должно быть конечным")
+        if self._samples and timestamp <= self._samples[-1][0]:
+            if timestamp == self._samples[-1][0]:
+                return False
+            self.reset()
         current = np.fromiter((occupied[square] for square in ALL_SQUARES), dtype=bool, count=64)
         self._samples.append((timestamp, current))
         cutoff = timestamp - self._seconds
-        while len(self._samples) > 1 and self._samples[1][0] <= cutoff:
+        # Keep at least three distinct samples even when the frame period is
+        # longer than the requested window (slow camera or expensive analysis).
+        while len(self._samples) > 3 and self._samples[1][0] <= cutoff:
             self._samples.popleft()
 
         if len(self._samples) < 3 or self._samples[0][0] > cutoff + 1e-9:
