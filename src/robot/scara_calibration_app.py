@@ -1363,11 +1363,23 @@ class CalibrationWindow(QMainWindow):
         arm = self.arm
         try:
             settings = self.game_panel.settings()
+            confirm_moves = self.game_panel.confirm_moves.isChecked()
             if settings.mode == "robot":
                 if arm is None or not arm.ready:
                     raise ValueError("Подключите реальную руку и подтвердите исходную позу")
                 if self.calibration is None:
                     raise ValueError("Откройте или рассчитайте карту реальной руки")
+                mode = ("Каждый ответ нужно подтвердить отдельно." if confirm_moves else
+                        "Рука начнёт ответ автоматически после распознавания хода или стартовой позиции.")
+                answer = QMessageBox.question(
+                    self, "Начать физическую партию?",
+                    f"{mode}\nСкорость {arm.config.speed:g} мм/с. Проверьте референс, карту и высоты. "
+                    "Освободите слоты для снятых фигур, проверьте резерв и уберите руки из рабочей зоны.",
+                    QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel,
+                )
+                if answer != QMessageBox.StandardButton.Ok or self.arm is not arm or self.pending is not None:
+                    return
                 arm.config = replace(arm.config, board_calibration=self.calibration)
             self.camera.stop_preview()
         except (ValueError, OSError) as error:
@@ -1375,7 +1387,8 @@ class CalibrationWindow(QMainWindow):
             return
         self._save_profile()
         self.status.setText("Подготовка партии…")
-        self._submit(lambda: WorkbenchGame(settings, self.camera.settings, arm), self._game_started)
+        camera = self.camera.settings
+        self._submit(lambda: WorkbenchGame(settings, camera, arm, confirm_moves=confirm_moves), self._game_started)
 
     def _game_started(self, game):
         self.game = game
@@ -1392,19 +1405,21 @@ class CalibrationWindow(QMainWindow):
             self.status.setText("Выберите фигуру и клетку на доске или введите ход.")
             return
         self.status.setText("Обработка хода…")
-        self._submit(lambda: game.advance(move), self._game_advanced)
+        approve = game.controller is not None and game.controller.state == GameState.AWAIT_APPROVAL
+        self._submit(lambda: game.advance(move, approve_robot=approve), self._game_advanced)
 
     def _automatic_turn(self):
         game = self.game
         if self.closing or self.game_closing or self.pending is not None or game is None or game.controller is None:
             return
         if self.game_panel.auto.isChecked() and not self.game_panel.candidates.isVisibleTo(self.game_panel):
-            if game.controller.state not in (GameState.ERROR, GameState.FINISHED):
+            if game.controller.state not in (GameState.ERROR, GameState.FINISHED, GameState.AWAIT_APPROVAL):
                 self._play_turn(None)
 
     def _game_advanced(self, state):
         self.game_panel.render(self.game, state)
         status = {GameState.FINISHED: "Партия завершена.", GameState.ERROR: "Партия остановлена. Ошибка на вкладке «Игра»."}
+        status[GameState.AWAIT_APPROVAL] = "Ответ рассчитан. Проверьте доску и подтвердите ход на вкладке «Игра»."
         self.status.setText(status.get(state, "Действие завершено. Подробности на вкладке «Игра»."))
 
     def _finish_game(self):

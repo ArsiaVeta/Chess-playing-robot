@@ -18,6 +18,7 @@ class GameState(Enum):
     WAIT_HUMAN = "WAIT_HUMAN"
     VERIFY_HUMAN = "VERIFY_HUMAN"
     THINKING = "THINKING"
+    AWAIT_APPROVAL = "AWAIT_APPROVAL"
     EXECUTE_ROBOT = "EXECUTE_ROBOT"
     VERIFY_ROBOT = "VERIFY_ROBOT"
     ERROR = "ERROR"
@@ -62,6 +63,7 @@ class GameController:
         after_robot_move: Callable[[MovePlan], None] | None = None,
         human_move_detector: Callable[[chess.Board, BoardObservation, BoardObservation], MoveDetection] | None = None,
         auto_verify_robot: bool = True,
+        require_approval: bool = False,
     ):
         if not 0 <= min_confidence <= 1:
             raise ValueError("min_confidence must be between 0 and 1")
@@ -81,6 +83,9 @@ class GameController:
         self.before_robot_move = before_robot_move
         self.after_robot_move = after_robot_move
         self.auto_verify_robot = auto_verify_robot
+        self.require_approval = require_approval
+        self.proposal: MovePlan | None = None
+        self.feedback: str = ""
         self._human_move_detector = human_move_detector
         self.state = GameState.FINISHED if game.outcome else GameState.WAIT_HUMAN
         self.error: str | None = None
@@ -97,7 +102,7 @@ class GameController:
     def has_reference(self) -> bool:
         return self._baseline is not None
 
-    def step(self, *, execute_robot: bool = True) -> GameState:
+    def step(self, *, execute_robot: bool = True, approve_robot: bool = False) -> GameState:
         """Poll once. Disabling execution still allows verification of a pending reply."""
         if self.state in (GameState.ERROR, GameState.FINISHED):
             return self.state
@@ -105,16 +110,30 @@ class GameController:
             self.state = GameState.FINISHED
             return self.state
         try:
-            self._step(execute_robot=execute_robot)
+            self._step(execute_robot=execute_robot, approve_robot=approve_robot)
         except Exception as exc:
             stage = self.state
             self.error = f"{stage.value}: {type(exc).__name__}: {exc}"
             self.state = GameState.ERROR
         return self.state
 
-    def _step(self, *, execute_robot: bool) -> None:
+    def _step(self, *, execute_robot: bool, approve_robot: bool) -> None:
         if self._pending_move is not None:
             self._verify_robot()
+            return
+        if self.proposal is not None:
+            if execute_robot and approve_robot:
+                # The operator may have moved a piece while reading the proposal.
+                # Check a fresh frame, retaining the original reference for verification.
+                observation = self._read_observation()
+                if observation is None or not self._reliable(observation):
+                    return
+                if not self._matches_position(self.game.board, observation, wait=True):
+                    return
+                if observation.changed_squares:
+                    self.feedback = "До запуска изменились клетки " + ", ".join(sorted(observation.changed_squares))
+                    return
+                self._execute_robot(self.proposal)
             return
         if self._baseline is None:
             observation = self._read_observation(initial=True)
@@ -140,24 +159,31 @@ class GameController:
                 detection = self._human_move_detector(self.game.board, self._baseline, observation)
             self.last_detection = detection
             if detection.status is not DetectionStatus.FOUND or detection.move is None:
+                self._reliable(observation)
                 self.state = GameState.WAIT_HUMAN
                 return
+            if detection.move not in self.game.board.legal_moves:
+                raise ValueError("Detector returned an illegal move")
             self._confirm_observation(observation)
             self.game.push(detection.move)
         if self.game.outcome is not None:
             self.state = GameState.FINISHED
         elif self.game.turn == self.robot_color:
             if execute_robot:
-                self._execute_robot()
+                self.state = GameState.THINKING
+                move = self.engine.choose_move(self.game.board.copy())
+                plan = plan_move(self.game.board, move, capture_slots=self._capture_slots, reserve=self._reserve)
+                if self.require_approval:
+                    self.proposal = plan
+                    self.state = GameState.AWAIT_APPROVAL
+                else:
+                    self._execute_robot(plan)
             else:
                 self.state = GameState.THINKING
 
-    def _execute_robot(self) -> None:
-        self.state = GameState.THINKING
-        move = self.engine.choose_move(self.game.board.copy())
-        plan = plan_move(
-            self.game.board, move, capture_slots=self._capture_slots, reserve=self._reserve
-        )
+    def _execute_robot(self, plan: MovePlan) -> None:
+        self.proposal = None
+        self.last_detection = None
         self.state = GameState.EXECUTE_ROBOT
         if self.before_robot_move is not None:
             self.before_robot_move(plan)
@@ -169,7 +195,7 @@ class GameController:
                 self._capture_slots.remove(action.slot)
             elif isinstance(action, PlaceReservePiece):
                 del self._reserve[action.slot]
-        self._pending_move = move
+        self._pending_move = plan.move
         self.state = GameState.VERIFY_ROBOT
         if self.after_robot_move is not None:
             self.after_robot_move(plan)
@@ -191,8 +217,10 @@ class GameController:
             if self.game.board.piece_at(square) != expected.piece_at(square)
         }
         if not changed.issubset(observation.changed_squares):
+            self.feedback = "Камера пока не подтвердила изменения на " + ", ".join(
+                sorted(changed - observation.changed_squares))
             if not self._wait_for_robot_position:
-                raise ValueError("Observed changes do not match the robot move")
+                raise ValueError(self.feedback)
             return
         self._confirm_observation(observation)
         self.game.push(move)
@@ -202,6 +230,7 @@ class GameController:
     def _read_observation(self, *, initial: bool = False) -> BoardObservation | None:
         read = self.vision.get_initial_observation if initial else self.vision.get_observation
         self.last_observation_timeout = None
+        self.feedback = ""
         try:
             return read(timeout=self.observation_timeout)
         except TimeoutError as exc:
@@ -213,14 +242,25 @@ class GameController:
         self._baseline = observation
 
     def _reliable(self, observation: BoardObservation) -> bool:
-        return observation.stable and all(
-            confidence >= self.min_confidence for confidence in observation.confidence.values()
-        )
+        if not observation.stable:
+            self.feedback = "Камера ждёт неподвижный кадр."
+        else:
+            weak = sorted(s for s, score in observation.confidence.items() if score < self.min_confidence)
+            if weak:
+                self.feedback = "Низкая уверенность на клетках " + ", ".join(weak)
+        return not self.feedback
 
-    @staticmethod
-    def _matches_position(board: chess.Board, observation: BoardObservation, *, wait: bool) -> bool:
+    def _matches_position(self, board: chess.Board, observation: BoardObservation, *, wait: bool) -> bool:
         occupied = {chess.square_name(square) for square in board.piece_map()}
-        matches = occupied == observation.occupied_squares
-        if not matches and not wait:
-            raise ValueError("Observed position does not match the expected position")
-        return matches
+        actual = observation.occupied_squares
+        if occupied == actual:
+            return True
+        notes = []
+        if occupied - actual:
+            notes.append("Не видны фигуры на " + ", ".join(sorted(occupied - actual)))
+        if actual - occupied:
+            notes.append("Лишние фигуры на " + ", ".join(sorted(actual - occupied)))
+        self.feedback = ". ".join(notes)
+        if not wait:
+            raise ValueError(f"Observed position does not match the expected position. {self.feedback}")
+        return False

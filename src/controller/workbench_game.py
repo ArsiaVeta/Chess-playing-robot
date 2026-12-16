@@ -9,7 +9,7 @@ from src.chess_core.engine import StockfishEngine
 from src.chess_core.game import ChessGame
 from src.chess_core.move_detector import DetectionStatus, MoveDetection, detect_move
 from src.controller.game_controller import GameController, GameState
-from src.robot.arm import MovePiece, PlaceReservePiece
+from src.robot.arm import MovePiece, PlaceReservePiece, RemovePiece
 from src.robot.mock_arm import MockArm
 from src.vision.board_vision import BoardVision
 from src.vision.live_frames import LiveCameraFrames
@@ -39,7 +39,7 @@ class TrainingEngine:
 
 
 class WorkbenchGame:
-    def __init__(self, settings, camera, arm=None):
+    def __init__(self, settings, camera, arm=None, *, confirm_moves=False):
         self.settings = settings
         self.game = ChessGame(settings.fen)
         if not self.game.board.is_valid():
@@ -90,6 +90,7 @@ class WorkbenchGame:
                 capture_slots=slots, reserve=reserve, min_confidence=camera.min_confidence,
                 observation_timeout=camera.timeout, wait_for_expected_position=True,
                 wait_for_robot_position=not physical, auto_verify_robot=physical,
+                require_approval=physical and confirm_moves,
                 before_robot_move=lambda plan: self._prepare(arm, plan, physical),
                 human_move_detector=lambda board, before, after: self._detect(
                     board, before, after, camera.min_confidence,
@@ -127,13 +128,23 @@ class WorkbenchGame:
         return MoveDetection(DetectionStatus.INVALID, candidates=detection.candidates,
                              reason="Выбранный ход не совпадает со свежим кадром.")
 
-    def advance(self, move=None):
+    def advance(self, move=None, *, approve_robot=False):
         if self.cancelled.is_set():
             raise RuntimeError("Партия остановлена")
         if self.controller is not None:
             self.explicit_move = chess.Move.from_uci(move) if move else None
             try:
-                return self.controller.step()
+                state = self.controller.step(approve_robot=approve_robot)
+                if state == GameState.AWAIT_APPROVAL:
+                    plan = self.controller.proposal
+                    self.instructions = [f"Предложен ответ {self.game.board.san(plan.move)} ({plan.move.uci()}).",
+                                         "Уберите руки и подтвердите движение по USB. Камера сверит расстановку ещё раз."]
+                    for action in plan.actions:
+                        if isinstance(action, RemovePiece):
+                            self.instructions.append(f"Снятие в слот «{action.slot}». Проверьте, что он свободен.")
+                        elif isinstance(action, PlaceReservePiece):
+                            self.instructions.append(f"Резервная фигура {action.piece.symbol()} в слоте «{action.slot}».")
+                return state
             finally:
                 self.explicit_move = None
         if move is not None:

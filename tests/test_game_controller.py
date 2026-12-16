@@ -292,3 +292,30 @@ def test_automatic_polling_waits_for_physical_start_and_reply():
     assert [move.uci() for move in game.history] == ["e2e4", "e7e5"]
     assert len(arm.log) == len(engine.positions) == 1
     assert len(vision.confirmed) == 3
+
+
+def test_approval_is_explicit_checks_fresh_board_and_does_not_repeat_motion():
+    game = ChessGame()
+    arm = MockArm(game.board)
+    engine = ScriptedEngine("e2e4")
+    vision = FakeVision(arm)
+    controller = GameController(game, vision, engine, arm, robot_color=chess.WHITE, require_approval=True,
+                                auto_verify_robot=False)
+    assert controller.step(approve_robot=True) is GameState.AWAIT_APPROVAL
+    assert controller.proposal.move.uci() == "e2e4"
+    assert not arm.log and not game.history
+    assert controller.step() is GameState.AWAIT_APPROVAL
+    vision.hidden_square = chess.A2
+    assert controller.step(approve_robot=True) is GameState.AWAIT_APPROVAL
+    assert "a2" in controller.feedback
+    assert not arm.log
+    vision.hidden_square = None
+    vision.confidence = 0.3
+    assert controller.step(approve_robot=True) is GameState.AWAIT_APPROVAL
+    assert "уверенность" in controller.feedback
+    vision.confidence = 1.0
+    assert controller.step(approve_robot=True) is GameState.VERIFY_ROBOT
+    assert controller.proposal is None
+    assert len(arm.log) == 1 and not game.history
+    assert controller.step(approve_robot=True) is GameState.WAIT_HUMAN
+    assert len(arm.log) == len(game.history) == len(engine.positions) == 1

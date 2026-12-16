@@ -331,7 +331,14 @@ class GamePanel(QWidget):
         form.addRow(engine)
         self.auto = QCheckBox("Автоматически считывать ходы с камеры")
         self.auto.setChecked(settings.auto_camera)
-        form.addRow(self.auto)
+        self.confirm_moves = QCheckBox("Подтверждать каждое движение робота")
+        self.confirm_moves.setChecked(True)
+        self.confirm_moves.setVisible(settings.mode == "robot")
+        self.mode.currentIndexChanged.connect(lambda: self.confirm_moves.setVisible(self.mode.currentData() == "robot"))
+        cameras = QHBoxLayout()
+        cameras.addWidget(self.auto)
+        cameras.addWidget(self.confirm_moves)
+        form.addRow(cameras)
         layout.addLayout(form)
 
         row = QHBoxLayout()
@@ -436,7 +443,9 @@ class GamePanel(QWidget):
                 log.append(controller.error)
             elif controller.last_observation_timeout:
                 log.append("Камера: " + controller.last_observation_timeout)
-            elif controller.last_detection:
+            elif controller.feedback:
+                log.append(controller.feedback)
+            elif controller.last_detection and controller.state == GameState.WAIT_HUMAN:
                 log.append(controller.last_detection.reason)
                 if controller.last_detection.candidates:
                     log.append("Кандидаты: " + ", ".join(move.uci() for move in controller.last_detection.candidates))
@@ -459,6 +468,7 @@ class GamePanel(QWidget):
                       self.path, self.think_time, self.depth, self.start):
             field.setEnabled(idle and not active)
         self.auto.setEnabled(not active or session.controller is not None)
+        self.confirm_moves.setEnabled(idle and not active)
         self.finish.setEnabled(active)
         self.move.setVisible(not active or session.controller is None)
         if not active:
@@ -476,7 +486,9 @@ class GamePanel(QWidget):
         self.turn.setEnabled(idle and active and not finished)
         self.turn.setText("Ход")
         if active and not screen:
-            if session.controller.state is GameState.VERIFY_ROBOT:
+            if session.controller.state is GameState.AWAIT_APPROVAL:
+                title = "Выполнить ответ по USB"
+            elif session.controller.state is GameState.VERIFY_ROBOT:
                 title = "Проверить ответ"
             elif not session.controller.has_reference:
                 title = "Проверить расстановку"
