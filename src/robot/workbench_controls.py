@@ -457,6 +457,19 @@ class GamePanel(QWidget):
                             EngineConfig(self.path.text().strip() or "stockfish", self.think_time.value(),
                                          self.depth.value() or None, self.engine_timeout), self.auto.isChecked())
 
+    def restore_settings(self, settings):
+        self.mode.setCurrentIndex(self.mode.findData(settings.mode))
+        self.color.setCurrentIndex(int(settings.robot_color))
+        self.fen.setText(settings.fen)
+        self.fish.setChecked(settings.use_stockfish)
+        self.path.setText(settings.engine.path)
+        self.think_time.setValue(settings.engine.time)
+        self.depth.setValue(settings.engine.depth or 0)
+        self.engine_timeout = settings.engine.timeout
+        self.auto.setChecked(settings.auto_camera)
+        self.confirm_moves.setChecked(True)
+        self._mode_changed()
+
     def _draw(self, board):
         self.board.pieces = board.piece_map()
         self.board.selected = self.selection

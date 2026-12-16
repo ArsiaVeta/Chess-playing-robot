@@ -32,6 +32,10 @@ def apply_theme(window):
         QTabBar::tab:selected {{ color: {success}; background: {card};
             border: 1px solid {edge}; font-weight: 600; }}
         QTabBar::tab:hover:!selected {{ background: {hover}; }}
+        QMenu {{ border: 1px solid {edge}; padding: 5px; background: {card}; }}
+        QMenu::item {{ padding: 6px 12px; border-radius: 4px; }}
+        QMenu::item:selected {{ background: {tint}; color: {success}; }}
+        QMenu::item:disabled {{ color: {muted}; }}
         QPushButton, QToolButton {{
             border: 1px solid {edge}; padding: 5px 10px; border-radius: 6px;
             background: {card}; min-height: 17px; font-weight: 500;

@@ -311,6 +311,18 @@ class CameraPanel(QWidget):
         return button
 
     @property
+    def busy(self):
+        return self._analysis is not None
+
+    def restore_settings(self, settings):
+        if self.busy or self.source is not None:
+            raise ValueError("Завершите просмотр и обработку снимка перед заменой профиля.")
+        self.settings = settings
+        with QSignalBlocker(self.index):
+            self.index.setValue(settings.index)
+        self._restore()
+
+    @property
     def dirty(self):
         return (self._orientation_needed or self.photo is not self._saved_photo
                 or tuple(self.points) != self._saved_points)

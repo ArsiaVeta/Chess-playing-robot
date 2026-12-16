@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 from serial.tools import list_ports
 
 from src.robot.arm import MovePiece, RemovePiece
+from src.robot.profile_menu import ProfileMenu
 from src.robot.scara_arm import ScaraArm
 from src.robot.scara_calibrate import build_report, describe_point, print_checks, save_report
 from src.controller.game_controller import GameState
@@ -62,7 +63,9 @@ class CalibrationWindow(QMainWindow):
         self.config = config
         profile = profile or WorkbenchSettings(arm=config)
         self.profile_path = profile_path
-        self.map_path = profile.map_path
+        self._profile_file = profile_path
+        self._profile_bytes = self._read_profile_bytes()
+        self.map_path = self._saved_map_path = profile.map_path
         self.calibration = None
         self.arm = None
         self.game = None
@@ -136,6 +139,8 @@ class CalibrationWindow(QMainWindow):
         self.game_panel.status_changed.connect(self.status.setText)
         self.sections.addTab(self.game_panel, "Игра")
         self.sections.addTab(self._console_controls(), "Сериал")
+        self.profile_menu = ProfileMenu(self)
+        header.addWidget(self.profile_menu)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(self.sections)
@@ -427,8 +432,15 @@ class CalibrationWindow(QMainWindow):
                 if commands:
                     last = commands[-1]
                     park = replace(self.arm.config.reference, z=round(self.config.travel_z, 3))
-                    via = "через референс" if any(c.position == park for c in commands[:-1]) else "напрямую"
-                    lines.append(f"Сейчас {via} · B{last.branch}\\nПлечо {degrees(last.shoulder):+.1f}°")
+                    here = self.arm.position
+                    through_park = (here.x, here.y) != (park.x, park.y) and any(
+                        c.position == park for c in commands[:-1]
+                    )
+                    via = "через референс" if through_park else "напрямую"
+                    _, elbow = joint_angles(last.position.x, last.position.y,
+                                            self.config.link1, self.config.link2, last.branch)
+                    lines.append(f"Сейчас {via} · B{last.branch}")
+                    lines.append(f"Плечо {degrees(last.shoulder):+z.1f}° · локоть {degrees(elbow):+z.1f}°")
                 else:
                     lines.append("Захват уже над клеткой.")
                     self.goto_button.setEnabled(False)
@@ -708,7 +720,7 @@ class CalibrationWindow(QMainWindow):
             arm = self.arm
             _, elbow = joint_angles(arm.position.x, arm.position.y, arm.config.link1, arm.config.link2, arm.branch)
             self.joint_position.setText(
-                f"B{arm.branch}     Плечо {degrees(arm.shoulder):+.1f}°     Локоть {degrees(elbow):+.1f}°"
+                f"B{arm.branch}     Плечо {degrees(arm.shoulder):+z.1f}°     Локоть {degrees(elbow):+z.1f}°"
             )
         elif not ready:
             self.joint_position.setText("Ветвь —     Плечо —     Локоть —")
@@ -732,6 +744,7 @@ class CalibrationWindow(QMainWindow):
         self.serial_input.setEnabled(manual and live)
         self.serial_send.setEnabled(manual and live)
         self.settings_save.setEnabled(manual and self.profile_path is not None)
+        self.profile_menu.setEnabled(manual)
         self.camera.set_locked(not manual)
         self.game_panel.refresh(self.game, idle and not self.game_closing)
         if idle and self._last_trial_pose and (not ready or self._last_trial_pose != (self.arm.position, self.arm.branch)):
@@ -875,13 +888,15 @@ class CalibrationWindow(QMainWindow):
         dialog = ArmSettings(self.config, self)
         if dialog.exec() == QDialog.DialogCode.Accepted and dialog.config != self.config:
             links_changed = (dialog.config.link1, dialog.config.link2) != (self.config.link1, self.config.link2)
+            if links_changed and not self._may_replace_marks():
+                return
             self.config = dialog.config
             self.trial_steps.setRowCount(0)
             if links_changed:
                 self._clear_marks()
                 self._mark_history.clear()
                 self._map_dirty = False
-                self.map_path = ""
+                self.map_path = self._saved_map_path = ""
             elif self.calibration is not None:
                 self._show_report(self.calibration)
             self.status.setText("Рабочая область обновлена.")
@@ -913,19 +928,65 @@ class CalibrationWindow(QMainWindow):
         self._save_profile()
         self._refresh()
 
+    def current_profile(self):
+        # A changed step or speed can autosave while a new map is incomplete.
+        # Only an explicitly opened or saved map should survive a restart.
+        selected = self._saved_map_path if self._map_dirty else self.map_path
+        return WorkbenchSettings(self.config, selected, self.camera.settings, self.game_panel.settings(),
+                                 self.speed.value(), self.step.value())
+
+    def _read_profile_bytes(self):
+        if self.profile_path is not None and self.profile_path.exists():
+            return self.profile_path.read_bytes()
+        return None
+
+    def _write_profile(self, profile):
+        if self._profile_file == self.profile_path and self._profile_bytes != self._read_profile_bytes():
+            raise ValueError("Файл профиля изменён снаружи. Сделайте копию и заново откройте приложение.")
+        profile.save(self.profile_path, backup=True)
+        self._profile_file = self.profile_path
+        self._profile_bytes = self._read_profile_bytes()
+        self._profile_error = ""
+
+    def restore_profile(self, profile):
+        if (self.arm is not None or self.pending is not None or self.game is not None or self.closing
+                or self.camera.source is not None or self.camera.busy):
+            raise ValueError("Остановите игру, просмотр камеры и отключите руку перед сменой профиля.")
+        if self.profile_path is not None:
+            self._write_profile(profile)
+        self.config = profile.arm
+        self._clear_marks()
+        self._mark_history.clear()
+        self._map_dirty = False
+        self.map_path = self._saved_map_path = profile.map_path
+        if self.map_path:
+            self._read_map(Path(self.map_path), remember=False)
+        self.camera.restore_settings(profile.camera)
+        self.game_panel.restore_settings(profile.game)
+        self.port.setCurrentText(self.config.port)
+        self.step.setValue(profile.step_mm)
+        self.speed.setValue(profile.jog_speed or self.config.speed)
+        self.jog_branch.setCurrentIndex(0)
+        for field in self.absolute.values():
+            field.setValue(0)
+        for key, field in self.angles.items():
+            with QSignalBlocker(field):
+                angle = getattr(self.config, key)
+                field.setValue(-1 if angle is None else angle)
+        self._show_piece_z()
+        self._refresh()
+        self.status.setText("Профиль загружен. Сверьте калибровки и высоты перед подключением.")
+
     def _save_profile(self):
         if self.profile_path is None:
             return False
         try:
-            profile = WorkbenchSettings(self.config, self.map_path, self.camera.settings,
-                                        self.game_panel.settings(), self.speed.value(), self.step.value())
-            profile.save(self.profile_path, backup=True)
+            self._write_profile(self.current_profile())
         except (OSError, ValueError) as error:
             self._profile_error = "Не удалось сохранить профиль"
             self.profile_hint.setText(self._profile_error)
             self.status.setText(f"Не удалось сохранить настройки: {error}")
             return False
-        self._profile_error = ""
         return True
 
     def _save_profile_button(self):
@@ -1002,7 +1063,7 @@ class CalibrationWindow(QMainWindow):
             QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )
-        if confirmed != QMessageBox.StandardButton.Ok:
+        if confirmed != QMessageBox.StandardButton.Ok or (not self.calibration and not self._may_replace_marks()):
             return
 
         cancel = self.connect_cancel = Event()
@@ -1028,6 +1089,9 @@ class CalibrationWindow(QMainWindow):
         self.jog_branch.setCurrentIndex(0)
         if self.calibration is None:
             self._clear_marks()
+            self._mark_history.clear()
+            self._map_dirty = False
+            self.map_path = self._saved_map_path
         self.config = replace(self.config, port=arm.config.port)
         self._save_profile()
         self.status.setText(f"Выставьте руку вручную в референс ({describe_point(arm.config.reference)} мм), "
@@ -1255,6 +1319,14 @@ class CalibrationWindow(QMainWindow):
         self._map_dirty = True
         self.map_path = ""
 
+    def _may_replace_marks(self):
+        if not self._map_dirty or not self.anchors:
+            return True
+        return QMessageBox.question(
+            self, "Сбросить замеры?", "Несохранённые координаты опорных клеток будут потеряны.",
+            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel,
+        ) == QMessageBox.StandardButton.Ok
+
     def _undo_mark(self):
         if not self._mark_history:
             return
@@ -1317,13 +1389,15 @@ class CalibrationWindow(QMainWindow):
     def _read_map(self, path, *, remember=True):
         try:
             calibration = BoardCalibration.from_file(path, for_hardware=True, config=self.config)
+            if remember and not self._may_replace_marks():
+                return
             self._show_report(calibration)
         except (OSError, ValueError) as error:
             self.status.setText(f"Не удалось открыть карту: {error}")
             return
         self._mark_history.clear()
         self._map_dirty = False
-        self.map_path = str(path)
+        self.map_path = self._saved_map_path = str(path)
         self.anchors = {cell: getattr(calibration, cell) for cell in CALIBRATION_SQUARES}
         for cell, point in self.anchors.items():
             self.mark_values[cell].setText(describe_point(point))
@@ -1348,8 +1422,11 @@ class CalibrationWindow(QMainWindow):
                      lambda _: self.status.setText(f"Захват над {cell} на высоте переноса."))
 
     def _save(self):
+        suggested = PROJECT / "data" / "scara-board.json"
+        if suggested.exists():
+            suggested = suggested.with_name(f"scara-board-{datetime.now():%Y-%m-%d-%H%M%S}.json")
         path, _ = QFileDialog.getSaveFileName(
-            self, "Сохранить карту", str(PROJECT / "data" / "scara-board.json"), "JSON (*.json)",
+            self, "Сохранить карту", str(suggested), "JSON (*.json)",
             options=QFileDialog.Option.DontConfirmOverwrite,
         )
         if not path:
@@ -1364,7 +1441,7 @@ class CalibrationWindow(QMainWindow):
         except OSError as error:
             self.status.setText(f"Не удалось сохранить карту: {error}")
         else:
-            self.map_path = str(output)
+            self.map_path = self._saved_map_path = str(output)
             self._map_dirty = False
             self._mark_history.clear()
             self._save_profile()
@@ -1464,6 +1541,16 @@ class CalibrationWindow(QMainWindow):
             else:
                 self._finish_game()
             return
+        if (self._map_dirty and self.anchors) or self.camera.dirty:
+            choice = QMessageBox.question(
+                self, "Закрыть программу?", "Несохранённые замеры руки или правки камеры будут потеряны.",
+                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel,
+            )
+            if choice != QMessageBox.StandardButton.Ok:
+                self.closing = False
+                self._refresh()
+                event.ignore()
+                return
         self.camera._stop_with_status()
         self.timer.stop()
         self.game_timer.stop()

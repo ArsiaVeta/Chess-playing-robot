@@ -589,6 +589,8 @@ def test_camera_job_rejects_broken_file_without_erasing_draft(window, tmp_path, 
     panel.index.setValue(1)
     assert panel.index.value() == panel.settings.index == 0
     assert panel.points == [(10, 290)]
+    assert not window.close() and window.isVisible()
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Ok)
 
 
 def test_vision_options_are_applied_to_the_game_and_roundtrip(window, tmp_path):
@@ -643,6 +645,7 @@ def test_trial_picker_selects_cells_and_never_issues_commands(window):
 
 
 def test_last_measurement_can_be_undone_without_erasing_file(window, tmp_path):
+    window.profile_path = tmp_path / "workbench.local"
     path = tmp_path / "arm.json"
     original = json.dumps({"version": 1, "anchors": {
         "a1": {"x": 270.5, "y": -115, "z": 0}, "h1": {"x": 271, "y": 115, "z": 0},
@@ -657,6 +660,10 @@ def test_last_measurement_can_be_undone_without_erasing_file(window, tmp_path):
     assert window.report["cells"]["h8"]["x"] == 40
     window.new_map.click()
     assert not window.anchors and window.table.rowCount() == 0
+    window.speed.setValue(52)
+    window.speed.editingFinished.emit()
+    saved = WorkbenchSettings.load(tmp_path, window.profile_path)
+    assert saved.map_path == str(path) and saved.jog_speed == 52
     window.undo_mark.click()
     assert window.calibration and path.read_text() == original
 
@@ -724,3 +731,55 @@ def test_rejected_servo_edit_is_rolled_back(window):
     assert window.config.open_angle is None
     assert window.angles["open_angle"].value() == -1
     assert "отличаться" in window.status.text()
+
+
+def test_autosave_does_not_overwrite_newer_file_from_another_window(window, tmp_path):
+    window.profile_path = tmp_path / "workbench.local"
+    assert window._save_profile()
+    original = window.profile_path.read_bytes()
+    other = WorkbenchSettings(jog_speed=30)
+    other.save(window.profile_path)
+    window.speed.setValue(40)
+    assert not window._save_profile()
+    assert "изменён" in window.status.text()
+    assert window.profile_path.read_bytes() != original
+    assert WorkbenchSettings.load(tmp_path, window.profile_path) == other
+
+
+def test_restore_profile_without_restarting_and_block_while_connected(window, tmp_path, monkeypatch):
+    window.profile_path = tmp_path / "workbench.local"
+    window.camera.directory = tmp_path / "data"
+    window.step.setValue(2)
+    window.speed.setValue(37)
+    window.angles["grip_angle"].setValue(80)
+    window.game_panel.color.setCurrentIndex(1)
+    window.settings_save.click()
+    archive = tmp_path / "мой профиль.zip"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: (str(archive), ""))
+    window.profile_menu.backup.trigger()
+    assert archive.is_file()
+    window.speed.setValue(65)
+    window.step.setValue(5)
+    window.angles["grip_angle"].setValue(82)
+    window.game_panel.color.setCurrentIndex(0)
+    window.settings_save.click()
+    before = window.profile_path.read_bytes()
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(archive), ""))
+    with monkeypatch.context() as cancelled:
+        cancelled.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Cancel)
+        window.profile_menu.load.trigger()
+        assert window.profile_path.read_bytes() == before and not list(window.camera.directory.iterdir())
+    window.profile_menu.load.trigger()
+    assert window.speed.value() == 37 and window.step.value() == 2 and window.angles["grip_angle"].value() == 80
+    assert window.game_panel.color.currentIndex() == 1 and window.game_panel.confirm_moves.isChecked()
+    assert WorkbenchSettings.load(tmp_path, window.profile_path) == window.current_profile()
+    window.profile_menu._available()
+    window.profile_menu.previous.trigger()
+    assert window.step.value() == 5 and window.angles["grip_angle"].value() == 82
+    assert window.profile_path.read_bytes() == before
+    connect_and_confirm(window)
+    window.profile_menu._available()
+    assert not window.profile_menu.previous.isEnabled() and not window.profile_menu.load.isEnabled()
+    with pytest.raises(ValueError, match="отключите"):
+        window.restore_profile(WorkbenchSettings())
+    assert window.arm.ready
