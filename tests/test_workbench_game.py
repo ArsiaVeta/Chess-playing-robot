@@ -46,6 +46,29 @@ def test_training_engine_prefers_mate_without_changing_original_position():
     assert board.is_checkmate()
 
 
+def test_training_engine_does_not_trade_a_queen_for_a_defended_pawn():
+    board = chess.Board("k3r3/8/8/4p3/8/8/4Q3/6K1 w - - 0 1")
+    assert board.parse_san("Qxe5")
+    assert TrainingEngine().choose_move(board) != board.parse_san("Qxe5")
+    assert not board.move_stack
+
+
+@pytest.mark.parametrize("color", [chess.BLACK, chess.WHITE])
+def test_undo_restores_before_human_turn_and_preserves_opening(color):
+    session = WorkbenchGame(GameSettings(robot_color=color), CameraSettings())
+    if color == chess.WHITE:
+        session.advance()
+    initial = session.game.board.fen()
+    assert not session.can_undo_turn
+    session.advance("Nf6" if color else "Nf3")
+    assert session.can_undo_turn
+    session.undo_turn()
+    assert session.game.board.fen() == initial
+    with pytest.raises(ValueError):
+        session.undo_turn()
+    session.close()
+
+
 def test_existing_default_arm_map_is_available_without_setting_a_path(tmp_path):
     board_map = tmp_path / "data" / "scara-board.json"
     board_map.parent.mkdir()
@@ -144,6 +167,8 @@ def test_camera_game_verifies_human_and_robot_moves_from_fresh_board_frames(mode
             assert [move.uci() for move in game.game.history] == ["e2e4"]
         assert game.advance() is GameState.WAIT_HUMAN
         assert game.game.board.fen() == board.fen()
+        with pytest.raises(ValueError):
+            game.undo_turn()
         if mode == "robot":
             assert "M3 T70" in peer.commands and "M5 T92" in peer.commands
             assert any(command.startswith("G1 ") and "Z-72.000" in command for command in peer.commands)

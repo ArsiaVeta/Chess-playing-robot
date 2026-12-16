@@ -1,4 +1,4 @@
-"""Chess session with legal move validation and explicit resignation."""
+"""Chess session with legal move validation, resignation and draw claims."""
 
 from enum import Enum
 
@@ -12,11 +12,11 @@ class ExternalTermination(Enum):
 class ChessGame:
     def __init__(self, fen: str = chess.STARTING_FEN):
         self.board = chess.Board(fen)
-        self._resigned: chess.Color | None = None
+        self._declared: chess.Outcome | None = None
 
     def new_game(self, fen: str = chess.STARTING_FEN) -> None:
         self.board = chess.Board(fen)
-        self._resigned = None
+        self._declared = None
 
     @property
     def history(self) -> tuple[chess.Move, ...]:
@@ -28,9 +28,11 @@ class ChessGame:
 
     @property
     def outcome(self) -> chess.Outcome | None:
-        if self._resigned is not None:
-            return chess.Outcome(ExternalTermination.RESIGNATION, not self._resigned)
-        return self.board.outcome()
+        return self._declared or self.board.outcome()
+
+    @property
+    def declared(self) -> bool:
+        return self._declared is not None
 
     def push(self, move: chess.Move | str) -> chess.Move:
         if self.outcome is not None:
@@ -43,8 +45,8 @@ class ChessGame:
         return move
 
     def undo(self) -> chess.Move:
-        if self._resigned is not None:
-            raise ValueError("Start a new game after resignation")
+        if self.declared:
+            raise ValueError("Start a new game after a declared result")
         if not self.board.move_stack:
             raise ValueError("No moves to undo")
         return self.board.pop()
@@ -54,4 +56,12 @@ class ChessGame:
             raise ValueError("The game is finished")
         if color is not None and not isinstance(color, bool):
             raise TypeError("color must be chess.WHITE or chess.BLACK")
-        self._resigned = self.turn if color is None else color
+        self._declared = chess.Outcome(ExternalTermination.RESIGNATION, not (self.turn if color is None else color))
+
+    def claim_draw(self) -> None:
+        if self.outcome is not None:
+            raise ValueError("The game is finished")
+        outcome = self.board.outcome(claim_draw=True)
+        if outcome is None:
+            raise ValueError("Сейчас нельзя потребовать ничью")
+        self._declared = outcome

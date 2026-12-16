@@ -16,23 +16,57 @@ from src.vision.live_frames import LiveCameraFrames
 
 
 class TrainingEngine:
-    """A small offline opponent for trying the application without Stockfish."""
+    """Deterministic two-ply opponent. Check the opponent's best reply to every move."""
+
+    _values = (100, 320, 330, 500, 900)
+    _center = chess.BB_D4 | chess.BB_E4 | chess.BB_D5 | chess.BB_E5
+    _mate = 100_000
+
+    def _value(self, board, color):
+        ours = board.occupied_co[color]
+        theirs = board.occupied_co[not color]
+        material = sum(
+            weight * ((pieces & ours).bit_count() - (pieces & theirs).bit_count())
+            for weight, pieces in zip(self._values, (board.pawns, board.knights, board.bishops,
+                                                     board.rooks, board.queens))
+        )
+        center = (self._center & ours).bit_count() - (self._center & theirs).bit_count()
+        return material + 12 * center
 
     def choose_move(self, board):
-        def score(move):
-            board.push(move)
-            try:
-                if board.is_checkmate():
-                    return 100, False, move.uci()
-                return (sum(value * (len(board.pieces(piece, not board.turn)) -
-                                    len(board.pieces(piece, board.turn)))
-                            for piece, value in enumerate((1, 3, 3, 5, 9), start=1)),
-                        move.to_square in (chess.D4, chess.E4, chess.D5, chess.E5), move.uci())
-            finally:
-                board.pop()
-
-        # A mate outranks any finite material score.
-        return max(board.legal_moves, key=score)
+        if board.is_game_over():
+            raise ValueError("Партия уже завершена")
+        trial = board.copy()
+        side = board.turn
+        best, selected = -self._mate - 1, None
+        # Captures first give a useful early cutoff and deterministic tie-breaking.
+        for move in sorted(board.legal_moves, key=board.is_capture, reverse=True):
+            trial.push(move)
+            if trial.is_checkmate():
+                return move
+            if trial.is_game_over():
+                score = 0
+            else:
+                # Prefer developing a minor piece to shuffling a rook on equal material.
+                bonus = 3 * (board.piece_type_at(move.from_square) in (chess.KNIGHT, chess.BISHOP)
+                             and chess.square_rank(move.from_square) in (0, 7))
+                score = self._mate
+                for reply in sorted(trial.legal_moves, key=trial.is_capture, reverse=True):
+                    trial.push(reply)
+                    if trial.is_checkmate():
+                        value = -self._mate
+                    elif trial.is_insufficient_material() or trial.is_stalemate():
+                        value = 0
+                    else:
+                        value = self._value(trial, side) + bonus
+                    trial.pop()
+                    score = min(score, value)
+                    if score <= best:
+                        break
+            trial.pop()
+            if score > best:
+                best, selected = score, move
+        return selected
 
     def close(self):
         pass
@@ -150,12 +184,31 @@ class WorkbenchGame:
         if move is not None:
             if self.game.turn == self.settings.robot_color:
                 raise ValueError("Сейчас очередь соперника")
-            self.game.push(move)
+            try:
+                parsed = self.game.board.parse_san(move)
+                self.game.push(parsed)
+            except ValueError as exc:
+                raise ValueError("Недопустимый ход. Введите ход в формате e2e4 или e4, Nf3, O-O.") from exc
         if self.game.outcome is None and self.game.turn == self.settings.robot_color:
-            reply = self.engine.choose_move(self.game.board)
+            reply = self.engine.choose_move(self.game.board.copy())
             if not self.cancelled.is_set():
                 self.game.push(reply)
         return GameState.FINISHED if self.game.outcome else GameState.WAIT_HUMAN
+
+    @property
+    def can_undo_turn(self):
+        if self.controller is not None or self.game.declared or self.cancelled.is_set():
+            return False
+        # A first move played by the computer has no human move to roll back.
+        needed = 1 if self.game.turn == self.settings.robot_color else 2
+        return len(self.game.board.move_stack) >= needed
+
+    def undo_turn(self):
+        if not self.can_undo_turn:
+            raise ValueError("Отменить ход можно только в партии на экране после своего хода")
+        if self.game.turn != self.settings.robot_color:
+            self.game.undo()
+        self.game.undo()
 
     def close(self):
         self.request_stop()

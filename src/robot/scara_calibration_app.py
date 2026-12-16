@@ -132,6 +132,7 @@ class CalibrationWindow(QMainWindow):
         self.camera = CameraPanel(profile.camera, PROJECT / "data", self._save_profile)
         self.sections.addTab(self.camera, "Камера")
         self.game_panel = GamePanel(profile.game, self._start_game, self._play_turn, self._finish_game)
+        self.game_panel.status_changed.connect(self.status.setText)
         self.sections.addTab(self.game_panel, "Игра")
         self.sections.addTab(self._console_controls(), "Сериал")
         scroll = QScrollArea()
@@ -961,6 +962,11 @@ class CalibrationWindow(QMainWindow):
                 self._disconnected(None)
             elif self.arm is not None and (self.arm.faulted or self.arm.transport.faulted or self.arm.transport.closed):
                 self._disconnect(reason=f"Ошибка связи: {error}.")
+            elif (complete == self._game_advanced and self.game is not None
+                  and self.game.controller is None and self.game.game.turn == self.game.settings.robot_color):
+                # The human move is already on the board when the engine fails.
+                self.game_panel.render(self.game, GameState.THINKING)
+                self.status.setText(f"Нет ответа соперника. Можно повторить запрос. {error}")
             else:
                 self.status.setText(f"Ошибка: {error}")
         else:
@@ -969,7 +975,7 @@ class CalibrationWindow(QMainWindow):
                 self._disconnect(reason="Подключение отменено.")
             else:
                 complete(result)
-                if self.arm is not None and self.arm.transport.faulted and not self.disconnecting:
+                if self.arm is not None and (self.arm.faulted or self.arm.transport.faulted) and not self.disconnecting:
                     self._disconnect(reason="Связь с Arduino потеряна.")
         self._refresh()
         if self.game_closing and self.game is not None and self.pending is None:
@@ -1392,6 +1398,9 @@ class CalibrationWindow(QMainWindow):
 
     def _game_started(self, game):
         self.game = game
+        if game.game.outcome is not None:
+            self._game_advanced(GameState.FINISHED)
+            return
         self.game_panel.render(game, GameState.WAIT_HUMAN)
         self.status.setText("Партия начата.")
         if game.controller is None and game.game.turn == game.settings.robot_color and not self.closing:

@@ -416,6 +416,75 @@ def test_screen_game_through_application(window):
     assert window.game is None
 
 
+def test_screen_board_legal_moves_flip_undo_and_save_result(window, tmp_path, monkeypatch):
+    panel = window.game_panel
+    window.sections.setCurrentWidget(panel)
+    panel.start.click()
+    wait_for(lambda: window.pending is None)
+    panel.flip.click()
+    assert panel.board.flipped
+
+    def pick(square):
+        point = panel.board.rect_for(square).center().toPoint()
+        QTest.mouseClick(panel.board, Qt.MouseButton.LeftButton, pos=point)
+
+    pick(chess.E2)
+    assert panel.board.legal == {chess.E3, chess.E4}
+    pick(chess.E5)
+    assert panel.board.selected == chess.E2 and window.pending is None
+    pick(chess.E4)
+    wait_for(lambda: window.pending is None)
+    assert len(window.game.game.history) == 2 and panel.board.flipped
+    assert panel.board.pieces[chess.E4] == chess.Piece(chess.PAWN, chess.WHITE)
+    assert "1. e4" in panel.log.toPlainText()
+    panel.undo.click()
+    assert window.game.game.board.fen() == chess.STARTING_FEN
+    assert not panel.pgn.isEnabled()
+    panel.move.setText("Nf3")
+    panel.turn.click()
+    wait_for(lambda: window.pending is None)
+    panel.resign.click()
+    assert not panel.undo.isEnabled() and not panel.move.isEnabled()
+    assert panel.game_record.headers["Result"] == "0-1"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: (str(tmp_path / "партия"), ""))
+    panel.pgn.click()
+    with (tmp_path / "партия.pgn").open(encoding="utf-8") as file:
+        record = chess.pgn.read_game(file)
+    assert record.headers["Result"] == "0-1"
+    assert tuple(record.mainline_moves()) == window.game.game.history
+
+
+def test_screen_game_recovers_without_replaying_human_move_when_engine_fails(window, monkeypatch):
+    panel = window.game_panel
+    panel.start.click()
+    wait_for(lambda: window.pending is None)
+
+    def fail(board):
+        raise RuntimeError("Engine failed")
+
+    monkeypatch.setattr(window.game.engine, "choose_move", fail)
+    panel.move.setText("e2e4")
+    panel.turn.click()
+    wait_for(lambda: window.pending is None)
+    assert "e2e4" in panel.log.toPlainText() and panel.board.pieces[chess.E4].color
+    assert not panel.move.isEnabled() and panel.undo.isEnabled()
+    monkeypatch.setattr(window.game.engine, "choose_move", lambda b: b.parse_san("e5"))
+    panel.turn.click()
+    wait_for(lambda: window.pending is None)
+    assert [m.uci() for m in window.game.game.history] == ["e2e4", "e7e5"]
+    assert panel.move.isEnabled()
+
+
+def test_finished_fen_is_reported_without_requesting_an_engine_move(window):
+    panel = window.game_panel
+    panel.fen.setText("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1")
+    panel.start.click()
+    wait_for(lambda: window.pending is None)
+    assert "Мат" in panel.title.text()
+    assert panel.board.check == chess.H8 and not panel.turn.isEnabled()
+    assert panel.pgn.isEnabled()
+
+
 def test_camera_panel_calibrates_from_photo_and_restores_its_profile(window, tmp_path, monkeypatch):
     photo = tmp_path / "original.png"
     cv2.imwrite(str(photo), np.full((300, 400, 3), 140, dtype=np.uint8))

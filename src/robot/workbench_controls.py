@@ -1,14 +1,14 @@
 """Dialogs and panels for hardware and game settings."""
 
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 
 import chess
 import chess.pgn
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QBrush, QColor
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
     QPushButton, QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
@@ -17,6 +17,7 @@ from src.chess_core.engine import EngineConfig
 from src.controller.game_controller import GameState
 from src.robot.scara_config import FIRMWARE_Z_MAX, FIRMWARE_Z_MIN, PieceHeights
 from src.robot.workbench_settings import GameSettings
+from src.robot.workbench_ui import BoardView
 
 
 PIECE_NAMES = dict(zip("pnbrqk", ("Пешка", "Конь", "Слон", "Ладья", "Ферзь", "Король")))
@@ -288,14 +289,21 @@ class ArmSettings(QDialog):
 
 
 class GamePanel(QWidget):
+    status_changed = Signal(str)
+
     def __init__(self, settings, start, advance, finish):
         super().__init__()
         self.advance_game = advance
         self.engine_timeout = settings.engine.timeout
         self.selection = None
         self.active_board = None
+        self._session = None
+        self._record_key = None
+        self._saved_fen = None
         layout = QVBoxLayout(self)
-        form = QFormLayout()
+        self.setup = QWidget()
+        self.setup.setObjectName("card")
+        form = QFormLayout(self.setup)
         self.mode = QComboBox()
         for label, value in (("Игра на экране", "screen"), ("Доска и камера · ответ вручную", "camera"),
                              ("Доска, камера и рука", "robot")):
@@ -307,7 +315,10 @@ class GamePanel(QWidget):
         self.color.setCurrentIndex(int(settings.robot_color))
         form.addRow(self.mode, self.color)
         self.fen = QLineEdit(settings.fen)
-        form.addRow("Начальная позиция FEN", self.fen)
+        fen = QHBoxLayout()
+        fen.addWidget(self.fen, 1)
+        attach_button(fen, "Начальная позиция", lambda: self.fen.setText(chess.STARTING_FEN))
+        form.addRow("FEN", fen)
         engine = QHBoxLayout()
         self.fish = QCheckBox("Stockfish")
         self.fish.setChecked(settings.use_stockfish)
@@ -333,47 +344,106 @@ class GamePanel(QWidget):
         self.auto.setChecked(settings.auto_camera)
         self.confirm_moves = QCheckBox("Подтверждать каждое движение робота")
         self.confirm_moves.setChecked(True)
-        self.confirm_moves.setVisible(settings.mode == "robot")
-        self.mode.currentIndexChanged.connect(lambda: self.confirm_moves.setVisible(self.mode.currentData() == "robot"))
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        self.fish.toggled.connect(self._mode_changed)
         cameras = QHBoxLayout()
         cameras.addWidget(self.auto)
         cameras.addWidget(self.confirm_moves)
+        self.start = attach_button(cameras, "Начать партию", start)
+        self.start.setProperty("role", "primary")
         form.addRow(cameras)
-        layout.addLayout(form)
+        layout.addWidget(self.setup)
 
         row = QHBoxLayout()
-        self.board = QTableWidget(8, 8)
-        self.board.setHorizontalHeaderLabels(tuple("abcdefgh"))
-        self.board.setVerticalHeaderLabels(tuple("87654321"))
-        self.board.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.board.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.board.cellClicked.connect(self._select_square)
-        for column in range(8):
-            self.board.setColumnWidth(column, 38)
-            self.board.setRowHeight(column, 36)
-        self.board.setFixedSize(330, 319)
-        row.addWidget(self.board)
+        self.board = BoardView()
+        self.board.picked.connect(self._select_square)
+        row.addWidget(self.board, 6)
+        panel = QWidget()
+        panel.setObjectName("card")
+        right = QVBoxLayout(panel)
+        self.title = QLabel("Выберите режим и начните партию")
+        self.title.setObjectName("title")
+        self.title.setWordWrap(True)
+        right.addWidget(self.title)
+        self.subtitle = QLabel()
+        self.subtitle.setObjectName("muted")
+        self.subtitle.setWordWrap(True)
+        right.addWidget(self.subtitle)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
-        row.addWidget(self.log, 1)
-        layout.addLayout(row)
+        self.log.setPlaceholderText("Здесь появятся запись партии и подсказки.")
+        right.addWidget(self.log, 1)
         actions = QHBoxLayout()
-        self.start = attach_button(actions, "Начать партию", start)
         self.move = QLineEdit()
-        self.move.setPlaceholderText("Ход, например e2e4")
+        self.move.setPlaceholderText("Ход · e2e4, e4, Nf3, O-O")
         self.move.returnPressed.connect(self._advance)
         actions.addWidget(self.move, 1)
         self.candidates = QComboBox()
         self.candidates.hide()
         actions.addWidget(self.candidates, 1)
         self.turn = attach_button(actions, "Ход", self._advance)
-        self.finish = attach_button(actions, "Завершить партию", finish)
-        self.pgn = attach_button(actions, "Сохранить PGN…", self._save_pgn)
+        self.turn.setProperty("role", "primary")
+        right.addLayout(actions)
+        self.live_auto = QCheckBox(self.auto.text())
+        self.live_auto.setChecked(self.auto.isChecked())
+        self.live_auto.toggled.connect(self.auto.setChecked)
+        self.auto.toggled.connect(self.live_auto.setChecked)
+        right.addWidget(self.live_auto)
+        edits = QHBoxLayout()
+        self.undo = attach_button(edits, "Отменить ход", self._undo)
+        self.undo.setToolTip("Вернуть позицию перед вашим последним ходом и ответом соперника")
+        self.draw = attach_button(edits, "Заявить ничью", self._declare_draw)
+        self.draw.setToolTip("При троекратном повторении позиции или по правилу 50 ходов")
+        self.resign = attach_button(edits, "Сдаться", self._resign)
+        right.addLayout(edits)
+        tools = QHBoxLayout()
+        self.flip = attach_button(tools, "Повернуть", self._flip)
+        self.copy_fen = attach_button(tools, "Скопировать FEN", self._copy_fen)
+        self.pgn = attach_button(tools, "Сохранить PGN…", self._save_pgn)
         self.pgn.setEnabled(False)
+        right.addLayout(tools)
+        self.finish = attach_button(right, "Закрыть партию", finish)
         self.game_record = None
-        layout.addLayout(actions)
+        row.addWidget(panel, 5)
+        layout.addLayout(row, 1)
+        self.color.currentIndexChanged.connect(self._preview)
+        self.fen.textChanged.connect(self._preview)
+        self._mode_changed()
         self.refresh(None, True)
-        self._draw(chess.Board())
+        self._preview()
+
+    def _mode_changed(self):
+        screen = self.mode.currentData() == "screen"
+        self.confirm_moves.setVisible(self.mode.currentData() == "robot")
+        self.auto.setVisible(not screen)
+        for field in (self.path, self.think_time, self.depth):
+            field.setEnabled(self.fish.isChecked())
+        self._preview()
+
+    def _preview(self):
+        if self._session is not None:
+            return
+        self.board.flipped = bool(self.color.currentData())
+        try:
+            board = chess.Board(self.fen.text().strip() or chess.STARTING_FEN)
+            if not board.is_valid():
+                raise ValueError
+        except ValueError:
+            self.title.setText("Проверьте позицию FEN")
+            self.subtitle.setText("Для начала партии нужна корректная расстановка.")
+            self._saved_fen = None
+            self.copy_fen.setEnabled(False)
+            self._draw(chess.Board.empty())
+            return
+        self._saved_fen = board.fen()
+        self.copy_fen.setEnabled(True)
+        self.title.setText("Вы играете за " + ("чёрных" if self.board.flipped else "белых"))
+        self.subtitle.setText({
+            "screen": "После старта выберите фигуру и клетку или введите ход. Рука и камера не используются.",
+            "camera": "Делайте ходы на доске за обе стороны. Камера проверит расстановку.",
+            "robot": "Проверьте карту, высоты и камеру. Ответ соперника выполнит реальная рука.",
+        }[self.mode.currentData()])
+        self._draw(board)
 
     def _pick_engine(self):
         path, _ = QFileDialog.getOpenFileName(self, "Исполняемый файл Stockfish")
@@ -388,104 +458,202 @@ class GamePanel(QWidget):
                                          self.depth.value() or None, self.engine_timeout), self.auto.isChecked())
 
     def _draw(self, board):
-        for rank in range(8):
-            for file in range(8):
-                square = chess.square(file, rank)
-                piece = board.piece_at(square)
-                item = QTableWidgetItem(piece.unicode_symbol() if piece else "")
-                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                item.setBackground(QBrush(QColor("#eadcc4" if (rank + file) % 2 else "#b78d6a")))
-                item.setForeground(QBrush(QColor("#241a14")))
-                font = item.font()
-                font.setPointSize(19)
-                item.setFont(font)
-                self.board.setItem(7 - rank, file, item)
+        self.board.pieces = board.piece_map()
+        self.board.selected = self.selection
+        self.board.legal = {m.to_square for m in board.legal_moves if m.from_square == self.selection} \
+            if self.selection is not None else set()
+        self.board.last = {board.peek().from_square, board.peek().to_square} if board.move_stack else set()
+        self.board.check = board.king(board.turn) if board.is_check() else None
+        self.board.tips = {s: f"{chess.square_name(s)} · {PIECE_NAMES[p.symbol().lower()]}"
+                           for s, p in self.board.pieces.items()}
+        self.board.caution.clear()
+        self.board.unreachable.clear()
+        self.board.update()
 
-    def _select_square(self, row, column):
+    def _flip(self):
+        self.board.flipped = not self.board.flipped
+        self.board.update()
+
+    def _copy_fen(self):
+        if self._saved_fen:
+            QApplication.clipboard().setText(self._saved_fen)
+            self.status_changed.emit("Позиция FEN скопирована.")
+
+    def _undo(self):
+        if self.undo.isEnabled() and self._session and self._session.can_undo_turn:
+            self._session.undo_turn()
+            self.render(self._session, GameState.WAIT_HUMAN)
+            self.refresh(self._session, True)
+            self.status_changed.emit("Восстановлена позиция перед вашим ходом.")
+
+    def _declare_draw(self):
+        if self.draw.isEnabled() and self._session:
+            self._session.game.claim_draw()
+            self.render(self._session, GameState.FINISHED)
+            self.refresh(self._session, True)
+            self.status_changed.emit(self.title.text())
+
+    def _resign(self):
+        session = self._session
+        if session is None or not self.resign.isEnabled():
+            return
+        answer = QMessageBox.question(
+            self, "Сдаться?", "Победа будет записана сопернику. Отменить сдачу нельзя.",
+            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel,
+        )
+        if answer == QMessageBox.StandardButton.Ok and self._session is session and self.resign.isEnabled():
+            session.game.resign(not session.settings.robot_color)
+            self.render(session, GameState.FINISHED)
+            self.refresh(session, True)
+            self.status_changed.emit(self.title.text())
+
+    def _select_square(self, square):
         board = self.active_board
         if board is None or not self.move.isEnabled():
             return
-        square = chess.square(column, 7 - row)
-        if (piece := board.piece_at(square)) is not None and piece.color == board.turn:
+        if square == self.selection:
+            self.selection = None
+        elif (piece := board.piece_at(square)) is not None and piece.color == board.turn:
             self.selection = square
         elif self.selection is not None:
             moves = [move for move in board.legal_moves if move.from_square == self.selection and move.to_square == square]
-            self.selection = None
             if len(moves) > 1:
                 options = [PIECE_NAMES[chess.piece_symbol(move.promotion)] for move in moves]
                 chosen, ok = QInputDialog.getItem(self, "Превращение", "Выберите фигуру", options, editable=False)
                 moves = [moves[options.index(chosen)]] if ok else []
-            if moves:
+            if moves and self.active_board is board and self.move.isEnabled():
+                self.selection = None
                 self.move.setText(moves[0].uci())
+                self._draw(board)
                 self._advance()
+                return
+        self._draw(board)
 
     def _advance(self):
-        candidate = self.candidates.currentData() if self.candidates.isVisibleTo(self) else None
-        self.advance_game(candidate or self.move.text().strip().lower() or None)
+        if not self.turn.isEnabled():
+            return
+        if self.candidates.isVisibleTo(self):
+            move = self.candidates.currentData()
+        else:
+            move = self.move.text().strip() if self.move.isEnabled() else None
+        self.advance_game(move or None)
+
+    def _record(self, session, outcome):
+        key = (session.game, session.game.history, outcome)
+        if key == self._record_key:
+            return
+        self._record_key = key
+        board = session.game.board
+        self.game_record = chess.pgn.Game.from_board(board)
+        opponent = "Stockfish" if session.settings.use_stockfish else "SCARA"
+        headers = self.game_record.headers
+        headers["Event"] = "SCARA"
+        headers["Date"] = self._date
+        headers["White"], headers["Black"] = (opponent, "Human") if session.settings.robot_color else ("Human", opponent)
+        if outcome:
+            headers["Result"] = outcome.result()
+        self._moves_text = str(self.game_record.mainline())
+        self._saved_fen = board.fen()
+        self.copy_fen.setEnabled(True)
+        self.pgn.setEnabled(bool(board.move_stack or outcome))
 
     def render(self, session, state):
+        if self._session is not session:
+            self._date = date.today().strftime("%Y.%m.%d")
+            self.board.flipped = session.settings.robot_color
+        self._session = session
         self.selection = None
         board = session.game.board
-        self.active_board = board if session.controller is None else None
+        controller = session.controller
+        self.active_board = board if controller is None else None
         self._draw(board)
-        self.game_record = chess.pgn.Game.from_board(board)
-        self.pgn.setEnabled(bool(session.game.history))
+        outcome = session.game.outcome
+        self._record(session, outcome)
         self.move.clear()
         self.candidates.clear()
         self.candidates.hide()
         log = []
-        if session.game.history:
-            log.append("Ходы · " + " ".join(move.uci() for move in session.game.history))
-        log.extend(session.instructions)
-        if session.controller is not None:
-            controller = session.controller
+        if board.move_stack:
+            log.append(self._moves_text + "\n")
+            log.append("Последние ходы · " + "  ".join(move.uci() for move in board.move_stack[-2:]))
+        self.title.setText("Ход " + ("белых" if board.turn else "чёрных") + (" · шах" if board.is_check() else ""))
+        engine = "Stockfish" if session.settings.use_stockfish else "Встроенный соперник"
+        self.subtitle.setText(f"{engine} · вы играете за " + ("чёрных" if session.settings.robot_color else "белых"))
+        if controller is not None:
+            if not controller.has_reference:
+                self.title.setText("Проверка расстановки")
+                log.append("Расставьте фигуры по FEN и проверьте начальный кадр.")
+            elif state is GameState.AWAIT_APPROVAL:
+                self.title.setText("Подтвердите ответ руки")
+                move = controller.proposal.move
+                self.board.caution.update((move.from_square, move.to_square))
+            elif state is GameState.VERIFY_ROBOT:
+                self.title.setText("Проверка ответа по камере")
+            log.extend(session.instructions)
             if controller.error:
+                self.title.setText("Партия остановлена")
                 log.append(controller.error)
             elif controller.last_observation_timeout:
                 log.append("Камера: " + controller.last_observation_timeout)
             elif controller.feedback:
                 log.append(controller.feedback)
             elif controller.last_detection and controller.state == GameState.WAIT_HUMAN:
-                log.append(controller.last_detection.reason)
-                if controller.last_detection.candidates:
-                    log.append("Кандидаты: " + ", ".join(move.uci() for move in controller.last_detection.candidates))
-                    if len(controller.last_detection.candidates) > 1 and controller.last_detection.move is None:
-                        self.candidates.addItem("Выберите подтверждённый ход", None)
-                        for move in controller.last_detection.candidates:
-                            self.candidates.addItem(move.uci(), move.uci())
-                        self.candidates.show()
-            if not controller.has_reference:
-                log.append("Расставьте фигуры по FEN и проверьте начальный кадр.")
-        outcome = session.game.outcome
-        if state is GameState.FINISHED and outcome is not None:
+                detection = controller.last_detection
+                log.append(detection.reason)
+                if len(detection.candidates) > 1 and detection.move is None:
+                    self.candidates.addItem("Выберите ход или считайте заново", None)
+                    for move in detection.candidates:
+                        self.candidates.addItem(move.uci(), move.uci())
+                    self.candidates.show()
+        if outcome is not None:
+            reason = {
+                "CHECKMATE": "Мат", "STALEMATE": "Пат", "INSUFFICIENT_MATERIAL": "Недостаточно материала",
+                "RESIGNATION": "Сдача", "THREEFOLD_REPETITION": "Троекратное повторение",
+                "FIVEFOLD_REPETITION": "Пятикратное повторение", "FIFTY_MOVES": "Правило 50 ходов",
+                "SEVENTYFIVE_MOVES": "Правило 75 ходов",
+            }.get(outcome.termination.name, "Партия завершена")
+            self.title.setText(f"{reason} · {outcome.result()}")
             log.append(f"Партия завершена. Результат {outcome.result()}.")
-            self.game_record.headers["Result"] = outcome.result()
-        self.log.setPlainText("\n".join(log))
+        content = "\n".join(log)
+        if self.log.toPlainText() != content:
+            self.log.setPlainText(content)
+            self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
 
     def refresh(self, session, idle):
         active = session is not None
-        for field in (self.mode, self.color, self.fen, self.fish, self.engine_file,
-                      self.path, self.think_time, self.depth, self.start):
-            field.setEnabled(idle and not active)
-        self.auto.setEnabled(not active or session.controller is not None)
-        self.confirm_moves.setEnabled(idle and not active)
+        screen = active and session.controller is None
+        self.setup.setVisible(not active)
+        self.setup.setEnabled(idle and not active)
+        self.finish.setVisible(active)
         self.finish.setEnabled(active)
-        self.move.setVisible(not active or session.controller is None)
+        self.live_auto.setVisible(active and not screen)
+        self.move.setVisible(screen)
+        self.turn.setVisible(active)
+        for action in (self.undo, self.draw, self.resign):
+            action.setVisible(screen)
+            action.setEnabled(False)
         if not active:
             self.candidates.hide()
+            if self._session is not None:
+                self._session = self.active_board = self.selection = None
+                self._preview()
         self.candidates.setEnabled(idle and active)
-        if not idle:
-            self.move.setEnabled(False)
-            self.turn.setEnabled(False)
+        self.move.setEnabled(False)
+        self.turn.setEnabled(False)
+        if not idle or not active:
             return
-        screen = active and session.controller is None
-        finished = active and (session.game.outcome is not None or (
-            session.controller is not None and session.controller.state is GameState.ERROR
-        ))
-        self.move.setEnabled(idle and screen and not finished)
-        self.turn.setEnabled(idle and active and not finished)
-        self.turn.setText("Ход")
-        if active and not screen:
+        finished = session.game.outcome is not None or (
+            not screen and session.controller.state in (GameState.ERROR, GameState.FINISHED)
+        )
+        self.turn.setEnabled(not finished)
+        if screen:
+            human = session.game.turn != session.settings.robot_color
+            self.move.setEnabled(human and not finished)
+            self.turn.setText("Сделать ход" if human else "Повторить ответ")
+            self.undo.setEnabled(session.can_undo_turn)
+            self.draw.setEnabled(not finished and human and session.game.board.can_claim_draw())
+            self.resign.setEnabled(not finished and human)
+        else:
             if session.controller.state is GameState.AWAIT_APPROVAL:
                 title = "Выполнить ответ по USB"
             elif session.controller.state is GameState.VERIFY_ROBOT:
@@ -506,5 +674,6 @@ class GamePanel(QWidget):
             try:
                 with (output if output.suffix else output.with_suffix(".pgn")).open("x", encoding="utf-8") as file:
                     print(self.game_record, file=file)
+                self.status_changed.emit(f"Партия сохранена в {file.name}")
             except OSError as error:
                 QMessageBox.warning(self, "Сохранение партии", str(error))
