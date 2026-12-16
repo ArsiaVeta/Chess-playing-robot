@@ -9,7 +9,6 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 import sys
 
-import chess
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QFontDatabase, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
@@ -17,7 +16,21 @@ from PySide6.QtWidgets import (
     QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
     QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
-from serial.tools import list_ports
+try:
+    import chess
+    import cv2
+    import numpy
+    import tomllib
+    from serial import Serial
+    from serial.tools import list_ports
+except (ImportError, OSError) as startup_error:
+    if __name__ != "__main__":
+        raise
+    startup_app = QApplication([sys.argv[0]])
+    QMessageBox.critical(None, "Зависимости SCARA",
+                         "Нужны Python 3.11 или новее и зависимости из requirements-calibration.txt. "
+                         "Запустите SCARA Setup для своей системы.\n\n" + str(startup_error))
+    sys.exit(1)
 
 from src.robot.arm import MovePiece, RemovePiece
 from src.robot.joint_view import JointView
