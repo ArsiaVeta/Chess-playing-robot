@@ -63,6 +63,7 @@ struct PathCheck {
   Point start;
   Point target;
   float speed;
+  float parts[RobotGeometry::maxChecks];
   unsigned int samples;
   unsigned int step;
   bool active = false;
@@ -268,22 +269,20 @@ void cmdMove(const Cmd& cmd) {
       path.planned.setBranch((int)cmd.valueB);
     }
   }
-  // Check one sample per loop so a long move cannot delay OFF. Commit the
+  // Check one extremum per loop so a long move cannot delay OFF. Commit the
   // branch only when the entire segment has passed the joint checks.
   path.start = current;
   path.target = target;
   path.speed = cmd.valueF;
-  path.samples = path.planned.hasLimits()
-      ? max(1U, (unsigned int)ceilf(hypotf(target.xmm - current.xmm, target.ymm - current.ymm)))
-      : 1U;
+  path.samples = path.planned.pathChecks(current.xmm, current.ymm, target.xmm, target.ymm, path.parts);
   path.step = 0;
   path.active = true;
 }
 
 void checkPathSample() {
   Point point = path.target;
-  if (++path.step < path.samples) {
-    const float part = (float)path.step / path.samples;
+  const float part = path.parts[path.step++];
+  if (path.step < path.samples) {
     point.xmm = path.start.xmm + (path.target.xmm - path.start.xmm) * part;
     point.ymm = path.start.ymm + (path.target.ymm - path.start.ymm) * part;
     point.zmm = path.start.zmm + (path.target.zmm - path.start.zmm) * part;

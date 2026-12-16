@@ -3,11 +3,6 @@
 #include <Arduino.h>
 #include <math.h>
 
-static float lawOfCosines(float a, float b, float c) {
-  float cosine = (a * a + b * b - c * c) / (2.0f * a * b);
-  return acosf(constrain(cosine, -1.0f, 1.0f));
-}
-
 RobotGeometry::RobotGeometry() {
   static_assert(0.001 <= L1 && L1 <= 9999.0 && 0.001 <= L2 && L2 <= 9999.0,
                 "Default SCARA link lengths are outside the configured range");
@@ -80,6 +75,42 @@ bool RobotGeometry::isPathReachable(float x0, float y0, float x1, float y1, floa
   return x * x + y * y >= minRadius * minRadius;
 }
 
+unsigned int RobotGeometry::pathChecks(float x0, float y0, float x1, float y1, float (&parts)[maxChecks]) const {
+  const float dx = x1 - x0, dy = y1 - y0;
+  const float length = hypotf(dx, dy);
+  unsigned int count = 0;
+  if (SCARA && hasLimits() && length > 0) {
+    // Same construction as scara_geometry._critical_points. Project onto
+    // the path and its normal. Elbow angle depends only on base distance.
+    const float along = (x0 * dx + y0 * dy) / length;
+    const float across = (y0 * dx - x0 * dy) / length;
+    const auto insert = [&](float distance) {
+      if (distance <= 0 || distance >= length) return;
+      const float part = distance / length;
+      unsigned int i = count++;
+      while (i && parts[i - 1] > part) {
+        parts[i] = parts[i - 1];
+        --i;
+      }
+      parts[i] = part;
+    };
+    insert(-along);
+    // At a stationary shoulder the second link is normal to the path.
+    // Intersect both possible elbow lines with the first link's circle.
+    if (shoulderLimited) {
+      for (int sign = -1; sign <= 1; sign += 2) {
+        const float side = across + sign * link2;
+        if (fabsf(side) > link1) continue;
+        const float projection = sqrtf((link1 - side) * (link1 + side));
+        insert(projection - along);
+        insert(-projection - along);
+      }
+    }
+  }
+  parts[count++] = 1.0f;
+  return count;
+}
+
 bool RobotGeometry::set(float x, float y, float z) {
   float radius = sqrtf(x * x + y * y);
   if (SCARA) {
@@ -94,25 +125,28 @@ bool RobotGeometry::set(float x, float y, float z) {
 
     // Both branches share the straight pose. Keep one branch for every
     // interpolation sample until the caller explicitly changes it there.
-    const bool straight = isStraightReference(x, y);
-    float shoulder = straight ? -HALF_PI : atan2f(y, x) - branch * lawOfCosines(radius, link1, link2) - HALF_PI;
+    // Unwrap the polar direction. On a segment outside the inner hole this
+    // turns by less than pi, even when the shoulder itself turns further.
+    float direction = atan2f(y, x);
     if (hasPrevious) {
-      while (shoulder - low > PI) {
-        shoulder -= TWO_PI;
-      }
-      while (shoulder - low < -PI) {
-        shoulder += TWO_PI;
-      }
+      while (direction - polar > PI) direction -= TWO_PI;
+      while (direction - polar < -PI) direction += TWO_PI;
     }
-    const float relativeElbow = straight ? 0.0f : branch * (PI - lawOfCosines(link1, link2, radius));
-    const float shoulderFromReference = shoulder + HALF_PI;
+    // Four times the triangle area. Factoring avoids cancellation close to
+    // either boundary, where acos on a rounded cosine loses precision.
+    const float area4 = sqrtf((maxRadius - radius) * (maxRadius + radius) *
+                             (radius - minRadius) * (radius + minRadius));
+    const float shoulderFromReference = direction - branch *
+        atan2f(area4, radius * radius + (link1 - link2) * (link1 + link2));
+    const float relativeElbow = branch * atan2f(area4, radius * radius - link1 * link1 - link2 * link2);
     const float tolerance = 0.000002f;
     if ((shoulderLimited && (shoulderFromReference < shoulderMin - tolerance ||
                             shoulderFromReference > shoulderMax + tolerance)) ||
         (elbowLimited && (relativeElbow < elbowMin - tolerance || relativeElbow > elbowMax + tolerance))) {
       return false;
     }
-    low = shoulder;
+    polar = direction;
+    low = shoulderFromReference - HALF_PI;
     elbow = relativeElbow;
     high = elbow + (33.0f / 62.0f) * low;
     rot = TWO_PI * z / LEAD;

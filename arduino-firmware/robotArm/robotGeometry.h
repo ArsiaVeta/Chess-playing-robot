@@ -10,6 +10,9 @@ public:
   float getReferenceX() const { return referenceX; }
   bool isStraightReference(float x, float y) const;
   bool isPathReachable(float x0, float y0, float x1, float y1, float z1) const;
+  // Up to one elbow extremum, four shoulder candidates and the endpoint.
+  static const unsigned int maxChecks = 6;
+  unsigned int pathChecks(float x0, float y0, float x1, float y1, float (&parts)[maxChecks]) const;
   bool set(float x, float y, float z);
   void reset();
   bool setLimits(float minShoulder, float maxShoulder, float minElbow, float maxElbow);
@@ -27,6 +30,7 @@ private:
   float link2;
   float referenceX;
   bool hasPrevious = false;
+  float polar = 0;
   int branch = -1;
   float rot = 0;
   float low = 0;

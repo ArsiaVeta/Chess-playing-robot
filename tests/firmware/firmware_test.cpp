@@ -114,11 +114,48 @@ static void testMotion() {
   for (int i = 0; i < 500; ++i) tick();
   assert(oldPulses == pulses[X_STEP_PIN] + pulses[Y_STEP_PIN]);
   assert(!motionEnabled && !positionKnown);
+
+  // Both ends are within 179.65 degrees. Halfway through the 1 mm leg
+  // the elbow reaches 179.673 and the move must be refused *before* a step.
+  run("M18\rM665 Z-180 E179.65\rG92\rM17\r");
+  assert(run("G1 X0.5 Y8.05 F50 B1\rM400\r") == "DONE M400\n");
+  oldPulses = pulses[X_STEP_PIN] + pulses[Y_STEP_PIN];
+  assert(run("G1 X-0.5 F50\rM400\r").find("ERR SCARA path") == 0);
+  assert(oldPulses == pulses[X_STEP_PIN] + pulses[Y_STEP_PIN]);
+  assert(positionKnown && motionEnabled && run("M114\r").find("POS X0.500") == 0);
 }
 
-int main(int argc, char**) {
+static void checkSegments() {
+  float first, second, x0, y0, x1, y1;
+  int branch;
+  while (std::cin >> first >> second >> branch >> x0 >> y0 >> x1 >> y1) {
+    RobotGeometry planned;
+    assert(planned.setLengths(first, second));
+    assert(planned.setLimits(-360, 360, -180, 180));
+    planned.setBranch(branch);
+    bool valid = planned.isPathReachable(x0, y0, x1, y1, 0) && planned.set(x0, y0, 0);
+    float peak = fabsf(planned.getShoulderRad());
+    float parts[RobotGeometry::maxChecks];
+    const unsigned int count = planned.pathChecks(x0, y0, x1, y1, parts);
+    assert(count >= 1 && count <= RobotGeometry::maxChecks && parts[count - 1] == 1);
+    for (unsigned int i = 0; valid && i < count; ++i) {
+      const float t = parts[i];
+      assert(t > 0 && t <= 1 && (!i || parts[i - 1] <= t));
+      valid = planned.set(t == 1 ? x1 : x0 + (x1 - x0) * t, t == 1 ? y1 : y0 + (y1 - y0) * t, 0);
+      peak = max(peak, fabsf(planned.getShoulderRad()));
+    }
+    if (valid) std::cout << std::setprecision(9) << peak << ' ' << planned.getShoulderRad() << '\n';
+    else std::cout << "blocked\n";
+  }
+}
+
+int main(int argc, char** argv) {
   setup();
   Serial.take();
+  if (argc > 1 && std::string(argv[1]) == "geometry") {
+    checkSegments();
+    return 0;
+  }
   if (argc > 1) {
     // Bridge for the Python transport and planner integration tests.
 #ifdef _WIN32

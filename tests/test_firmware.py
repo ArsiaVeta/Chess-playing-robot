@@ -1,6 +1,7 @@
 """Exercise the actual Arduino dispatcher on a host with a deterministic clock."""
 
 from pathlib import Path
+from random import Random
 import shutil
 import subprocess
 
@@ -31,6 +32,30 @@ def firmware(tmp_path_factory):
 
 def test_sketch_with_mock_clock_and_pins(firmware):
     subprocess.run([firmware], check=True, timeout=10)
+
+
+def test_firmware_and_python_agree_on_extrema_and_unwrapped_shoulder(firmware):
+    rng = Random(4835)
+    queries, expected = [], []
+    for first, second in [(153, 161), (161, 153), (160, 160), (151.125, 164.384)]:
+        config = ScaraConfig(link1=first, link2=second, shoulder_limits=(-360, 360))
+        for _ in range(500):
+            coords = [round(rng.uniform(-215, 215), 3) for _ in range(4)]
+            start, end = Point(*coords[:2], 0), Point(*coords[2:], 0)
+            for branch in (-1, 1):
+                queries.append(" ".join(map(str, (first, second, branch, *coords))))
+                try:
+                    expected.append(config.check_joint_path(start, end, branch))
+                except ValueError:
+                    expected.append(None)
+    result = subprocess.run([firmware, "geometry"], text=True, input="\n".join(queries),
+                            check=True, capture_output=True, timeout=10)
+    for query, answer, angles in zip(queries, result.stdout.splitlines(), expected, strict=True):
+        if angles is None:
+            assert answer == "blocked", query
+        else:
+            assert answer != "blocked", query
+            assert tuple(map(float, answer.split())) == pytest.approx(angles, abs=0.0001), query
 
 
 class SketchSerial:
