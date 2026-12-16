@@ -16,6 +16,12 @@ def make_obs(occupied_set=START_OCCUPIED, **kwargs):
     return BoardObservation(**params)
 
 
+@pytest.mark.parametrize("timestamp", [float("nan"), float("inf"), -float("inf")])
+def test_observation_rejects_nonfinite_timestamp(timestamp):
+    with pytest.raises(ValueError, match="timestamp"):
+        make_obs(timestamp=timestamp)
+
+
 def test_valid_observation():
     obs = make_obs(changed_squares={"e2", "e4"}, frame_id=3, timestamp=12.5)
     assert len(obs.occupied) == 64

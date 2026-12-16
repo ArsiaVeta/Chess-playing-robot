@@ -1,7 +1,7 @@
 """Conservative move inference from two board observations."""
 
 import math
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
 
@@ -29,8 +29,34 @@ def _occupancy(board: chess.Board) -> dict[str, bool]:
     return {chess.square_name(s): board.piece_at(s) is not None for s in chess.SQUARES}
 
 
-def _changed_squares(original: dict[int, chess.Piece], after: chess.Board) -> set[str]:
-    return {chess.square_name(s) for s in chess.SQUARES if original.get(s) != after.piece_at(s)}
+def _observation_mask(observation: BoardObservation) -> int:
+    return sum(chess.BB_SQUARES[s] for s, name in enumerate(chess.SQUARE_NAMES) if observation.occupied[name])
+
+
+def _change_mask(changed: frozenset[str] | set[str]) -> int:
+    return sum(chess.BB_SQUARES[chess.parse_square(name)] for name in changed)
+
+
+def _legal_transitions(board: chess.Board) -> Iterator[tuple[chess.Move, int, int]]:
+    """Yield the occupied and changed masks without copying 64 cells per candidate."""
+    trial = None
+    for move in board.legal_moves:
+        if board.is_castling(move) or board.is_en_passant(move):
+            # Let python-chess resolve special moves, including Chess960 rook
+            # placements where a square can stay occupied but change identity.
+            if trial is None:
+                trial = board.copy(stack=False)
+            trial.push(move)
+            occupied = trial.occupied
+            changed = ((board.occupied ^ occupied) | (board.kings ^ trial.kings) |
+                       (board.rooks ^ trial.rooks))
+            trial.pop()
+        else:
+            source = chess.BB_SQUARES[move.from_square]
+            target = chess.BB_SQUARES[move.to_square]
+            occupied = (board.occupied & ~source) | target
+            changed = source | target
+        yield move, occupied, changed
 
 
 def detect_move(board: chess.Board, before: BoardObservation, after: BoardObservation,
@@ -39,31 +65,27 @@ def detect_move(board: chess.Board, before: BoardObservation, after: BoardObserv
     if not 0 <= min_confidence <= 1:
         raise ValueError("min_confidence must be between 0 and 1")
     if not before.stable or not after.stable:
-        return MoveDetection(DetectionStatus.UNSTABLE, reason="Observation is not stable")
+        return MoveDetection(DetectionStatus.UNSTABLE, reason="Кадр нестабилен")
     if any(v < min_confidence for obs in (before, after) for v in obs.confidence.values()):
-        return MoveDetection(DetectionStatus.INVALID, reason="Observation confidence is too low")
-    if dict(before.occupied) != _occupancy(board):
-        return MoveDetection(DetectionStatus.INVALID, reason="Before observation does not match the position")
+        return MoveDetection(DetectionStatus.INVALID, reason="Низкая уверенность распознавания")
+    if _observation_mask(before) != board.occupied:
+        return MoveDetection(DetectionStatus.INVALID, reason="Эталонный кадр не совпадает с текущей позицией")
 
-    candidates = []
-    original = board.piece_map()
-    for move in board.legal_moves:
-        trial = board.copy(stack=False)
-        trial.push(move)
-        if _occupancy(trial) != dict(after.occupied):
-            continue
-        changed = _changed_squares(original, trial)
-        if (require_changes or after.changed_squares) and not changed.issubset(after.changed_squares):
-            continue
-        candidates.append(move)
-    candidates = tuple(candidates)
+    seen = _observation_mask(after)
+    changes = _change_mask(after.changed_squares)
+    if not board.chess960 and seen == board.occupied and not changes:
+        return MoveDetection(DetectionStatus.NO_MOVE, reason="С момента последнего хода изменений нет")
+    candidates = tuple(
+        move for move, occupied, changed in _legal_transitions(board)
+        if occupied == seen and (not (require_changes or changes) or changed & changes == changed)
+    )
     if len(candidates) == 1:
-        return MoveDetection(DetectionStatus.FOUND, candidates[0], candidates, "One legal move matches")
+        return MoveDetection(DetectionStatus.FOUND, candidates[0], candidates, "Ход распознан")
     if candidates:
-        return MoveDetection(DetectionStatus.AMBIGUOUS, candidates=candidates, reason="Multiple legal moves match")
-    if dict(before.occupied) == dict(after.occupied) and not after.changed_squares:
-        return MoveDetection(DetectionStatus.NO_MOVE, reason="No changes observed")
-    return MoveDetection(DetectionStatus.INVALID, reason="No legal move matches the observation")
+        return MoveDetection(DetectionStatus.AMBIGUOUS, candidates=candidates, reason="Подходят несколько ходов")
+    if board.occupied == seen and not changes:
+        return MoveDetection(DetectionStatus.NO_MOVE, reason="Изменений нет")
+    return MoveDetection(DetectionStatus.INVALID, reason="Расстановка не соответствует легальному ходу")
 
 
 def detect_move_from_comparison(
@@ -81,7 +103,7 @@ def detect_move_from_comparison(
     ):
         raise ValueError("Expected finite nonnegative scores for all 64 squares")
     if not after.stable:
-        return MoveDetection(DetectionStatus.UNSTABLE, reason="Observation is not stable")
+        return MoveDetection(DetectionStatus.UNSTABLE, reason="Кадр нестабилен")
 
     occupied_before = _occupancy(board)
     observed_changes = {
@@ -94,21 +116,16 @@ def detect_move_from_comparison(
         )
     }
     if not observed_changes:
-        return MoveDetection(DetectionStatus.NO_MOVE, reason="No supported changes from the confirmed position")
+        return MoveDetection(DetectionStatus.NO_MOVE, reason="С момента последнего хода изменений нет")
 
-    original = board.piece_map()
-    candidates = []
-    for move in board.legal_moves:
-        trial = board.copy(stack=False)
-        trial.push(move)
-        if observed_changes != _changed_squares(original, trial):
-            continue
-        if all(bool(trial.piece_at(chess.parse_square(s))) == after.occupied[s] for s in observed_changes):
-            candidates.append(move)
-
-    matches = tuple(candidates)
+    mask = _change_mask(observed_changes)
+    seen = _observation_mask(after)
+    matches = tuple(
+        move for move, occupied, changed in _legal_transitions(board)
+        if mask == changed and not ((occupied ^ seen) & mask)
+    )
     if len(matches) == 1:
-        return MoveDetection(DetectionStatus.FOUND, matches[0], matches, "One legal move explains the changes")
+        return MoveDetection(DetectionStatus.FOUND, matches[0], matches, "Ход распознан")
     if matches:
-        return MoveDetection(DetectionStatus.AMBIGUOUS, candidates=matches, reason="Multiple legal moves match")
-    return MoveDetection(DetectionStatus.INVALID, reason="No legal move explains all supported changes")
+        return MoveDetection(DetectionStatus.AMBIGUOUS, candidates=matches, reason="Подходят несколько ходов")
+    return MoveDetection(DetectionStatus.INVALID, reason="Расстановка не соответствует легальному ходу")
