@@ -64,7 +64,7 @@ class WorkbenchGame:
 
         if physical:
             slots = tuple(arm.config.slots)
-            reserve = {name: chess.Piece.from_symbol(piece) for name, piece in arm.config.reserve.items()}
+            reserve = arm.config.reserve_pieces()
             arm.reserve = reserve.copy()
             arm.captured.clear()
         else:

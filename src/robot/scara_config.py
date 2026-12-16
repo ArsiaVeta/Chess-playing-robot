@@ -1,14 +1,19 @@
 """Coordinate calibration for the current SCARA firmware."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import math
 from pathlib import Path
+from sys import float_info
 import tomllib
 
 import chess
 
 from src.robot.scara_geometry import check_joint_path
+
+
+def finite_number(value):
+    return type(value) in (float, int) and abs(value) <= float_info.max
 
 
 @dataclass(frozen=True)
@@ -18,12 +23,15 @@ class Point:
     z: float
 
     def rounded(self):
+        if not all(map(finite_number, (self.x, self.y, self.z))):
+            raise ValueError("Coordinates must be finite numbers")
         return Point(round(self.x, 3), round(self.y, 3), round(self.z, 3))
 
 
 CALIBRATION_SQUARES = ("a1", "h1", "a8")
 DEFAULT_LINK_LENGTHS = (153.0, 161.0)
 FIRMWARE_Z_MIN, FIRMWARE_Z_MAX = -140.0, 210.0
+MIN_SPEED, MAX_SPEED = 5.0, 250.0
 
 
 @dataclass(frozen=True)
@@ -34,8 +42,10 @@ class BoardCalibration:
 
     def __post_init__(self):
         for point in (self.a1, self.h1, self.a8):
+            if not isinstance(point, Point):
+                raise ValueError("Для калибровки нужны три точки XYZ")
             for value in (point.x, point.y, point.z):
-                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                if not finite_number(value) or abs(value) > 20000:
                     raise ValueError("Координаты опорных точек должны быть конечными числами")
         ux, uy = self.h1.x - self.a1.x, self.h1.y - self.a1.y
         vx, vy = self.a8.x - self.a1.x, self.a8.y - self.a1.y
@@ -51,11 +61,22 @@ class BoardCalibration:
         )
 
     @classmethod
-    def from_file(cls, path):
-        with Path(path).open(encoding="utf-8") as file:
+    def from_file(cls, path, *, for_hardware=False, config=None):
+        path = Path(path)
+        with path.open(encoding="utf-8-sig") as file:
             data = json.load(file)
-        if not isinstance(data, dict) or data.get("version") != 1:
+        if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
             raise ValueError("Неизвестный формат калибровки доски")
+        if for_hardware and (data.get("source", "usb") != "usb" or path.name.lower().endswith(".emulator.json")):
+            raise ValueError("Для движения нужна карта, записанная на реальной руке.")
+        if "link_lengths_mm" in data:
+            lengths = data["link_lengths_mm"]
+            if (not isinstance(lengths, list) or len(lengths) != 2 or
+                    not all(finite_number(n) and 0.001 <= n <= 9999 for n in lengths)):
+                raise ValueError("В карте неверно указаны длины звеньев")
+            if config is not None and lengths != [config.link1, config.link2]:
+                raise ValueError(f"Карта рассчитана для звеньев {lengths[0]:g} и {lengths[1]:g} мм. "
+                                 "Сверьте длины с профилем или заново запишите точки.")
         try:
             return cls(**{name: Point(**data["anchors"][name]) for name in CALIBRATION_SQUARES})
         except (KeyError, TypeError) as error:
@@ -98,6 +119,11 @@ class ScaraConfig:
     z_positive_up: bool = True
 
     def __post_init__(self):
+        for name in ("piece_heights", "slots", "reserve", "posts"):
+            if not isinstance(getattr(self, name), dict):
+                raise ValueError(f"В поле {name} нужен словарь значений")
+        if self.board_calibration is not None and not isinstance(self.board_calibration, BoardCalibration):
+            raise ValueError("Неверный формат карты руки")
         if not isinstance(self.port, str) or not self.port.strip():
             raise ValueError("Specify a serial port")
         if isinstance(self.baudrate, bool) or not isinstance(self.baudrate, int) or self.baudrate <= 0:
@@ -105,10 +131,12 @@ class ScaraConfig:
         for name in ("timeout", "boot_delay", "link1", "link2", "square_size",
                      "axis_to_rank8", "travel_z", "grip_z", "release_z", "speed", "clearance"):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            if not finite_number(value):
                 raise ValueError(f"{name} must be a finite number")
-        if min(self.timeout, self.link1, self.link2, self.square_size) <= 0 or self.speed < 5:
-            raise ValueError("Lengths and timeout must be positive; speed must be at least 5 mm/s")
+        if min(self.timeout, self.link1, self.link2, self.square_size) <= 0:
+            raise ValueError("Lengths and timeout must be positive")
+        if not MIN_SPEED <= self.speed <= MAX_SPEED:
+            raise ValueError("Скорость должна быть от 5 до 250 мм/с")
         for name in ("link1", "link2"):
             length = round(getattr(self, name), 3)
             if not 0.001 <= length <= 9999:
@@ -119,7 +147,7 @@ class ScaraConfig:
         if type(self.z_positive_up) is not bool:
             raise ValueError("Укажите направление подъёма по Z")
         for value in (self.min_z, self.max_z):
-            if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+            if value is not None and not finite_number(value):
                 raise ValueError("Пределы координаты Z должны быть конечными числами")
         if not FIRMWARE_Z_MIN <= self.lower_z <= 0 <= self.upper_z <= FIRMWARE_Z_MAX:
             raise ValueError("Диапазон Z должен включать 0 и лежать в пределах от −140 до +210 мм")
@@ -134,48 +162,62 @@ class ScaraConfig:
             if symbol not in chess.PIECE_SYMBOLS[1:] or not isinstance(profile, PieceHeights):
                 raise ValueError("Профиль высот должен относиться к типу шахматной фигуры")
             for value in (profile.height, profile.grip_z, profile.release_z):
-                if value is not None and (
-                    isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
-                ):
+                if value is not None and not finite_number(value):
                     raise ValueError(f"{symbol}: высоты должны быть конечными числами")
             if profile.height is not None and profile.height <= 0:
                 raise ValueError(f"{symbol}: высота фигуры должна быть положительной")
             pick, drop = self.piece_z(chess.Piece.from_symbol(symbol))
             if not self._valid_piece_z(pick, drop):
                 raise ValueError(f"{symbol}: проверьте высоты захвата и отпускания относительно диапазона Z")
+        occupied = {}
         for name, xy in self.slots.items():
-            if not isinstance(name, str) or not name or len(xy) != 2:
+            if not isinstance(name, str) or not name.strip() or not isinstance(xy, (list, tuple)) or len(xy) != 2:
                 raise ValueError("Each slot needs a name and [x, y] coordinates")
-            self.check_point(Point(*xy, self.grip_z))
+            point = Point(*xy, self.grip_z).rounded()
+            self.check_point(point)
+            if point in occupied:
+                raise ValueError(f"Слоты «{occupied[point]}» и «{name}» имеют одинаковые координаты")
+            occupied[point] = name
         for name, symbol in self.reserve.items():
             if name not in self.slots or symbol not in (*"PNBRQK", *"pnbrqk"):
                 raise ValueError("Резервная фигура должна быть привязана к известному слоту")
         for label, limits, bound in (("Плечо", self.shoulder_limits, 360), ("Локоть", self.elbow_limits, 180)):
-            if limits is not None and (len(limits) != 2 or not all(
-                type(value) in (float, int) and math.isfinite(value) for value in limits
+            if limits is not None and (not isinstance(limits, (list, tuple)) or len(limits) != 2 or not all(
+                finite_number(value) for value in limits
             ) or not -bound <= limits[0] <= 0 <= limits[1] <= bound or limits[0] == limits[1]):
                 raise ValueError(f"{label}: введите возрастающий диапазон углов, включающий 0°")
         for name, post in self.posts.items():
-            if not name.strip() or len(post) not in (3, 4) or not all(
-                type(value) in (float, int) and math.isfinite(value) for value in post[:3]
-            ) or post[2] <= 0 or (len(post) == 4 and post[3] not in ("both", "first", "second")):
+            if (not isinstance(name, str) or not name.strip() or not isinstance(post, (list, tuple))
+                    or len(post) not in (3, 4) or not all(finite_number(value) for value in post[:3])
+                    or post[2] <= 0 or (len(post) == 4 and post[3] not in ("both", "first", "second"))):
                 raise ValueError("Стойке нужны имя, координаты X/Y и положительный радиус с зазором")
 
     @classmethod
-    def from_file(cls, path: str | Path, *, load_calibration=True):
+    def from_file(cls, path: str | Path, *, load_calibration=True, for_hardware=False):
         path = Path(path)
         with path.open("rb") as file:
             data = tomllib.load(file)
+        if not isinstance(data.get("scara"), dict) or not isinstance(data.get("pieces", {}), dict):
+            raise ValueError("Проверьте разделы [scara] и [pieces] в настройках")
         options = dict(data["scara"])
         calibration_path = options.pop("board_calibration", None)
-        calibration = None
-        if load_calibration and calibration_path is not None:
+        try:
+            profiles = {name: PieceHeights(**values) for name, values in data.get("pieces", {}).items()}
+            config = cls(**options, slots=data.get("slots", {}), piece_heights=profiles,
+                         reserve=data.get("reserve", {}), posts=data.get("posts", {}))
+        except TypeError as error:
+            raise ValueError(f"Некорректные поля калибровки SCARA. {error}") from error
+        if calibration_path is not None:
             if not isinstance(calibration_path, str) or not calibration_path.strip():
                 raise ValueError("board_calibration должен содержать путь к JSON")
-            calibration = BoardCalibration.from_file(path.parent / calibration_path)
-        profiles = {name: PieceHeights(**values) for name, values in data.get("pieces", {}).items()}
-        return cls(**options, slots=data.get("slots", {}), board_calibration=calibration,
-                   piece_heights=profiles, reserve=data.get("reserve", {}), posts=data.get("posts", {}))
+            if load_calibration:
+                calibration = BoardCalibration.from_file(path.parent / calibration_path,
+                                                         for_hardware=for_hardware, config=config)
+                return replace(config, board_calibration=calibration)
+        return config
+
+    def reserve_pieces(self):
+        return {name: chess.Piece.from_symbol(piece) for name, piece in self.reserve.items()}
 
     @property
     def has_mechanical_limits(self):

@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 import chess
 
 from src.robot.arm import ActionResult, ActionStatus, Arm, MovePiece, RemovePiece, PlaceReservePiece
-from src.robot.scara_config import DEFAULT_LINK_LENGTHS, Point
+from src.robot.scara_config import DEFAULT_LINK_LENGTHS, MAX_SPEED, MIN_SPEED, Point, finite_number
 
 
 @dataclass(frozen=True)
@@ -23,7 +23,7 @@ class ScaraArm(Arm):
         self.config = config
         self.transport = transport
         self.pieces = dict(board.piece_map())
-        self.reserve = dict(reserve or {})
+        self.reserve = config.reserve_pieces() if reserve is None else dict(reserve)
         self.captured = {}
         self.position = config.reference
         self.branch = -1
@@ -81,15 +81,15 @@ class ScaraArm(Arm):
 
     def sync_position(self, board):
         """Accept piece identities after a camera-confirmed human turn."""
-        if self.faulted:
+        if self.faulted or self.transport.faulted or self.transport.closed:
             raise RuntimeError("Arm needs recovery")
         self.pieces = dict(board.piece_map())
 
     def _check_jog(self, speed):
-        if not self.ready or self.faulted:
+        if not self.ready or self.faulted or self.transport.faulted or self.transport.closed:
             raise RuntimeError("Arm uninitialized or requires recovery")
-        if not 5 <= speed < float("inf"):
-            raise ValueError("Jog speed must be finite and at least 5 mm/s")
+        if not finite_number(speed) or not MIN_SPEED <= speed <= MAX_SPEED:
+            raise ValueError("Скорость должна быть от 5 до 250 мм/с")
 
     def _send(self, commands, *, on_command=None):
         for command in commands:
@@ -117,7 +117,7 @@ class ScaraArm(Arm):
         target = target.rounded()
         can_switch = self._can_switch(self.position, self.shoulder)
         if branch is not None:
-            if branch not in (-1, 1):
+            if type(branch) is not int or branch not in (-1, 1):
                 raise ValueError("Ветвь локтя должна быть B-1 или B1")
             branches = (branch,)
         elif can_switch and (
@@ -264,7 +264,7 @@ class ScaraArm(Arm):
         trial.config = replace(self.config, board_calibration=calibration, speed=speed)
         trial.pieces = board.piece_map()
         trial.captured = {}
-        trial.reserve = {name: chess.Piece.from_symbol(piece) for name, piece in self.config.reserve.items()}
+        trial.reserve = self.config.reserve_pieces()
         return trial._plan_actions(actions)
 
     def execute_trial(self, board, actions, calibration, *, speed, on_command=None):
@@ -277,7 +277,7 @@ class ScaraArm(Arm):
             raise
 
     def execute(self, action):
-        if not self.ready or self.faulted:
+        if not self.ready or self.faulted or self.transport.faulted or self.transport.closed:
             result = ActionResult(ActionStatus.EMERGENCY_STOP, "Arm uninitialized or requires recovery")
         else:
             try:
@@ -325,7 +325,7 @@ class ScaraArm(Arm):
         config = self.config
         grip_z, release_z = config.piece_z(piece)
         heights = [
-            profile.height for other in self.pieces.values()
+            profile.height for other in (*self.pieces.values(), *self.reserve.values(), *self.captured.values())
             if (profile := config.piece_heights.get(other.symbol().lower())) is not None
             and profile.height is not None
         ]
@@ -335,6 +335,8 @@ class ScaraArm(Arm):
 
     def _commands(self, source, target):
         config = self.config
+        if self._over(source) == self._over(target):
+            raise ValueError("Точки захвата и отпускания совпадают после округления до 0,001 мм")
         commands = []
         current = self.position
         branch = self.branch

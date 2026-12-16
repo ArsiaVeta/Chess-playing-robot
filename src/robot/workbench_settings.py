@@ -10,7 +10,7 @@ import tomllib
 import chess
 
 from src.chess_core.engine import EngineConfig
-from src.robot.scara_config import PieceHeights, ScaraConfig
+from src.robot.scara_config import PieceHeights, ScaraConfig, finite_number
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,35 @@ class CameraSettings:
     timeout: float = 5.0
     options: dict = field(default_factory=dict)
 
+    def __post_init__(self):
+        for index in (self.index, self.calibrated_index if self.calibrated_index is not None else self.index):
+            if type(index) is not int or not 0 <= index <= 32:
+                raise ValueError("Номер камеры должен быть целым числом от 0 до 32")
+        if not isinstance(self.corners, str) or not isinstance(self.empty_photo, str):
+            raise ValueError("Пути к калибровке камеры должны быть строками")
+        if not finite_number(self.min_confidence) or not 0 <= self.min_confidence <= 1:
+            raise ValueError("Уверенность должна быть от 0 до 1")
+        if not finite_number(self.timeout) or self.timeout <= 0 or not isinstance(self.options, dict):
+            raise ValueError("Проверьте тайм-аут и настройки камеры")
+        opts = self.options
+        for key in ("align_frames", "compensate_lighting", "enhance_dark_contrast", "fit_start"):
+            if type(opts.get(key, False)) is not bool:
+                raise ValueError(f"Недопустимый переключатель камеры {key}")
+        for key in ("occupancy_threshold", "motion_threshold", "transition_threshold", "replacement_threshold"):
+            if key in opts and (not finite_number(opts[key]) or not 0 < opts[key] < 255):
+                raise ValueError(f"Проверьте порог {key}")
+        if opts.get("transition_threshold", 8) > opts.get("replacement_threshold", 20):
+            raise ValueError("Порог замены должен быть не ниже порога перемещения")
+        stable = opts.get("stable_frames", 3)
+        if type(stable) is not int or stable < 2:
+            raise ValueError("Для устойчивости нужно не меньше двух кадров")
+        seconds = opts.get("consensus_seconds", 0.5)
+        agreement = opts.get("consensus_agreement", 0.7)
+        if not finite_number(seconds) or not 0 <= seconds < self.timeout:
+            raise ValueError("Интервал согласия кадров должен быть короче тайм-аута камеры")
+        if not finite_number(agreement) or not 0.5 < agreement <= 1:
+            raise ValueError("Доля согласных кадров должна быть больше 0,5 и не больше 1")
+
 
 @dataclass(frozen=True)
 class GameSettings:
@@ -33,6 +62,12 @@ class GameSettings:
     engine: EngineConfig = field(default_factory=EngineConfig)
     auto_camera: bool = False
 
+    def __post_init__(self):
+        if (self.mode not in ("screen", "robot", "camera") or not isinstance(self.fen, str)
+                or not isinstance(self.engine, EngineConfig)
+                or any(type(flag) is not bool for flag in (self.use_stockfish, self.robot_color, self.auto_camera))):
+            raise ValueError("Проверьте режим игры, цвет и настройки соперника")
+
 
 @dataclass(frozen=True)
 class WorkbenchSettings:
@@ -41,11 +76,22 @@ class WorkbenchSettings:
     camera: CameraSettings = field(default_factory=CameraSettings)
     game: GameSettings = field(default_factory=GameSettings)
 
+    def __post_init__(self):
+        if not isinstance(self.map_path, str) or "\0" in self.map_path:
+            raise ValueError("Неверный путь к карте руки")
+
     @classmethod
     def load(cls, root, path):
+        try:
+            return cls._load(Path(root), Path(path))
+        except (TypeError, KeyError, AttributeError, OverflowError) as error:
+            raise ValueError(f"Повреждены поля рабочего профиля. {error}") from error
+
+    @classmethod
+    def _load(cls, root, path):
         if path.exists():
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict) or data.get("version") != 1:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
                 raise ValueError("Неизвестная версия рабочего профиля")
             arm = data["arm"]
             arm["piece_heights"] = {
@@ -82,17 +128,26 @@ class WorkbenchSettings:
                             engine=EngineConfig.from_file(engine) if engine.exists() else EngineConfig())
         return cls(arm, board_map, camera, game)
 
-    def save(self, path: Path):
+    def save(self, path: Path, *, backup=False):
         data = asdict(self)
         data["arm"].pop("board_calibration")
         data["version"] = 1
-        path.parent.mkdir(parents=True, exist_ok=True)
-        file = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
-        temporary = Path(file.name)
-        try:
-            with file:
-                json.dump(data, file, ensure_ascii=False, indent=2, allow_nan=False)
-                file.write("\n")
-            os.replace(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        content = (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode()
+        if backup and path.exists():
+            previous = path.read_bytes()
+            if previous == content:
+                return
+            _atomic_save(path.with_name(path.name + ".bak.local"), previous)
+        _atomic_save(path, content)
+
+
+def _atomic_save(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    file = NamedTemporaryFile(dir=path.parent, delete=False)
+    temporary = Path(file.name)
+    try:
+        with file:
+            file.write(content)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)

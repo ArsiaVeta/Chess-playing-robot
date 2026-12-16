@@ -291,6 +291,7 @@ class GamePanel(QWidget):
     def __init__(self, settings, start, advance, finish):
         super().__init__()
         self.advance_game = advance
+        self.engine_timeout = settings.engine.timeout
         self.selection = None
         self.active_board = None
         layout = QVBoxLayout(self)
@@ -377,7 +378,7 @@ class GamePanel(QWidget):
         return GameSettings(self.mode.currentData(), self.fish.isChecked(), bool(self.color.currentData()),
                             self.fen.text().strip() or chess.STARTING_FEN,
                             EngineConfig(self.path.text().strip() or "stockfish", self.think_time.value(),
-                                         self.depth.value() or None), self.auto.isChecked())
+                                         self.depth.value() or None, self.engine_timeout), self.auto.isChecked())
 
     def _draw(self, board):
         for rank in range(8):

@@ -68,7 +68,7 @@ class VisionOptions(QDialog):
             ("Порог замены фигуры", "replacement_threshold", 20, 0.1, 254),
             ("Порог движения кадра", "motion_threshold", 4, 0.1, 254),
             ("Согласие кадров, с", "consensus_seconds", 0.5, 0, 10),
-            ("Согласие занятости (0–1)", "consensus_agreement", 0.7, 0.01, 1),
+            ("Согласие занятости (0,51–1)", "consensus_agreement", 0.7, 0.51, 1),
         ):
             field = QDoubleSpinBox()
             field.setRange(low, high)
@@ -76,7 +76,7 @@ class VisionOptions(QDialog):
             self.numeric[key] = field
             layout.addRow(label, field)
         stable = QSpinBox()
-        stable.setRange(1, 100)
+        stable.setRange(2, 100)
         stable.setValue(settings.options.get("stable_frames", 3))
         self.numeric["stable_frames"] = stable
         layout.addRow("Стабильных кадров", stable)
@@ -102,7 +102,11 @@ class VisionOptions(QDialog):
             QMessageBox.warning(self, "Настройки зрения", "Порог замены должен быть не ниже порога перемещения.")
             return
         options = self.settings.options | values | {key: field.isChecked() for key, field in self.flags.items()}
-        self.settings = replace(self.settings, min_confidence=confidence, timeout=timeout, options=options)
+        try:
+            self.settings = replace(self.settings, min_confidence=confidence, timeout=timeout, options=options)
+        except ValueError as error:
+            QMessageBox.warning(self, "Настройки зрения", str(error))
+            return
         super().accept()
 
 

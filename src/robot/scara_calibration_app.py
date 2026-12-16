@@ -2,7 +2,6 @@
 
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import replace
-import json
 from math import degrees
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -106,7 +105,7 @@ class CalibrationWindow(QMainWindow):
         self.game_timer.start(400)
         self._refresh_ports()
         if self.map_path:
-            self._read_map(Path(self.map_path))
+            self._read_map(Path(self.map_path), remember=False)
         self._refresh()
 
     def _connection_controls(self):
@@ -602,7 +601,7 @@ class CalibrationWindow(QMainWindow):
             return False
         try:
             profile = WorkbenchSettings(self.config, self.map_path, self.camera.settings, self.game_panel.settings())
-            profile.save(self.profile_path)
+            profile.save(self.profile_path, backup=True)
         except (OSError, ValueError) as error:
             self.status.setText(f"Не удалось сохранить настройки: {error}")
             return False
@@ -913,12 +912,9 @@ class CalibrationWindow(QMainWindow):
         if select_tab:
             self.tabs.setCurrentWidget(self.routes if self.report["checks"]["issues"] else self.table)
 
-    def _read_map(self, path):
+    def _read_map(self, path, *, remember=True):
         try:
-            calibration = BoardCalibration.from_file(path)
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if data.get("source") == "emulator" or path.name.endswith(".emulator.json"):
-                raise ValueError("Для движения нужна карта, записанная на реальной руке.")
+            calibration = BoardCalibration.from_file(path, for_hardware=True, config=self.config)
             self._show_report(calibration)
         except (OSError, ValueError) as error:
             self.status.setText(f"Не удалось открыть карту: {error}")
@@ -928,7 +924,8 @@ class CalibrationWindow(QMainWindow):
         for cell, point in self.anchors.items():
             self.mark_values[cell].setText(describe_point(point))
         self.status.setText(f"Открыта карта «{path.name}».")
-        self._save_profile()
+        if remember:
+            self._save_profile()
         self._refresh()
 
     def _load_map(self):
@@ -1050,12 +1047,15 @@ class CalibrationWindow(QMainWindow):
 def main():
     app = QApplication([sys.argv[0]])
     app.setApplicationName("Калибровка SCARA")
+    profile_path = PROFILE_PATH
     try:
         profile = WorkbenchSettings.load(PROJECT, PROFILE_PATH)
     except (OSError, ValueError, TypeError, KeyError) as error:
-        QMessageBox.warning(None, "Настройки SCARA", f"Ошибка чтения профиля: {error}")
+        QMessageBox.warning(None, "Настройки SCARA", f"Ошибка чтения профиля: {error}\n"
+                            "Автосохранение выключено. Исходный профиль оставлен без изменений.")
         profile = WorkbenchSettings()
-    window = CalibrationWindow(profile.arm, profile=profile, profile_path=PROFILE_PATH)
+        profile_path = None
+    window = CalibrationWindow(profile.arm, profile=profile, profile_path=profile_path)
     window.show()
     return app.exec()
 

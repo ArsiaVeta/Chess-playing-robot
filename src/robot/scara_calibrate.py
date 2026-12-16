@@ -14,7 +14,7 @@ from tempfile import NamedTemporaryFile
 import chess
 
 from src.robot.scara_arm import ScaraArm
-from src.robot.scara_config import BoardCalibration, CALIBRATION_SQUARES, ScaraConfig
+from src.robot.scara_config import BoardCalibration, CALIBRATION_SQUARES, MAX_SPEED, MIN_SPEED, ScaraConfig
 from src.robot.scara_emulator import EmulatedSerial
 from src.robot.serial_transport import SerialTransport
 
@@ -51,37 +51,50 @@ def build_report(calibration, config):
     travel = {}
     pair_count = 0
 
-    def check(start, end, label):
+    diagnostics = {name: {"branches": [], "issues": [], "blocked_transfers": []} for name in points}
+    park = replace(config.reference, z=round(config.travel_z, 3))
+
+    def check(start, end, label, cell=None, *, both=False):
+        branches = []
         try:
-            config.check_segment(start, end)
-            if config.has_mechanical_limits:
+            if not config.has_mechanical_limits:
+                config.check_segment(start, end)
+                return [-1, 1]
+            errors = []
+            for branch in (-1, 1):
                 try:
-                    config.check_joint_path(start, end, -1)
-                except ValueError as first:
-                    try:
-                        config.check_joint_path(start, end, 1)
-                    except ValueError as second:
-                        raise ValueError(f"B-1: {first}. B1: {second}") from None
+                    config.check_joint_path(start, end, branch, 0.0 if start == park else None)
+                    branches.append(branch)
+                    if not both:
+                        break
+                except ValueError as error:
+                    errors.append(f"B{branch}: {error}")
+            if not branches:
+                raise ValueError(". ".join(errors))
         except ValueError as error:
-            issues.append(f"{label} — {error}")
-            return False
-        return True
+            issue = f"{label} — {error}"
+            issues.append(issue)
+            if cell:
+                diagnostics[cell]["issues"].append(issue)
+        return branches
 
     for cell, point in points.items():
         # Check the measured plane as well as the game driver's working heights.
-        check(point, point, f"{cell}, высота указателя")
+        check(point, point, f"{cell}, высота указателя", cell)
         above = replace(point, z=config.travel_z).rounded()
-        if not check(above, above, f"{cell}, высота переноса"):
+        if not check(above, above, f"{cell}, высота переноса", cell):
             continue
         travel[cell] = above
-        check(config.reference, above, f"парковка → {cell}")
-        check(above, config.reference.rounded(), f"{cell} → парковка")
-        check(above, replace(above, z=round(config.grip_z, 3)), f"{cell}, высота захвата")
-        check(above, replace(above, z=round(config.release_z, 3)), f"{cell}, высота отпускания")
+        # The return along the same segment reverses the joint angles of
+        # the outward leg, including any wrap around the negative X axis.
+        diagnostics[cell]["branches"] = check(park, above, f"парковка ↔ {cell}", cell, both=True)
+        check(above, replace(above, z=round(config.grip_z, 3)), f"{cell}, высота захвата", cell)
+        check(above, replace(above, z=round(config.release_z, 3)), f"{cell}, высота отпускания", cell)
 
-    # The straight-line workspace check is symmetric on the transfer plane.
     for left, right in combinations(travel, 2):
-        check(travel[left], travel[right], f"{left} ↔ {right}")
+        if not check(travel[left], travel[right], f"{left} ↔ {right}"):
+            diagnostics[left]["blocked_transfers"].append(right)
+            diagnostics[right]["blocked_transfers"].append(left)
         pair_count += 1
 
     ux, uy = calibration.h1.x - calibration.a1.x, calibration.h1.y - calibration.a1.y
@@ -89,8 +102,10 @@ def build_report(calibration, config):
 
     return {
         "version": 1,
+        "link_lengths_mm": [config.link1, config.link2],
         "anchors": {cell: asdict(getattr(calibration, cell)) for cell in CALIBRATION_SQUARES},
         "cells": {cell: asdict(point) for cell, point in points.items()},
+        "diagnostics": diagnostics,
         "grid": {
             "file_step_mm": math.hypot(ux, uy) / 7,
             "rank_step_mm": math.hypot(vx, vy) / 7,
@@ -185,6 +200,7 @@ def run_calibration(arm, output_path, *, speed=5.0, read=input, output=print):
                     print_checks(report, output)
                 if command == "save":
                     path = Path(argument).expanduser() if argument else output_path
+                    report["source"] = "emulator" if isinstance(arm.transport.connection, EmulatedSerial) else "usb"
                     try:
                         save_report(report, path)
                     except FileExistsError:
@@ -210,8 +226,8 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, help="Путь для команды save без аргумента")
     parser.add_argument("--speed", type=float, default=5.0, help="Скорость ручного подвода в мм/с")
     args = parser.parse_args(argv)
-    if not 5 <= args.speed < math.inf:
-        parser.error("--speed должна быть конечной и не меньше 5 мм/с")
+    if not MIN_SPEED <= args.speed <= MAX_SPEED:
+        parser.error("--speed должна быть от 5 до 250 мм/с")
 
     config_path = args.config or Path("config/scara.local.toml" if args.usb else "config/scara.example.toml")
     output_path = args.output or Path("data/scara-board.json" if args.usb else "data/scara-board.emulator.json")

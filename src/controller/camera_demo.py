@@ -252,7 +252,7 @@ def main(argv=None) -> int:
                 arm = MockArm(game.board)
                 slots = tuple(f"capture-{i}" for i in range(1, 33))
             else:
-                config = ScaraConfig.from_file(args.scara_config)
+                config = ScaraConfig.from_file(args.scara_config, for_hardware=args.arm == "scara")
                 if args.arm == "scara":
                     transport = SerialTransport.open(config)
                 else:
@@ -265,6 +265,7 @@ def main(argv=None) -> int:
 
             def prepare_real_move(plan):
                 arm.sync_position(game.board)
+                arm.validate_actions(plan.actions)
                 print(f"Рука выполняет ответ: {plan.move.uci()}")
 
             if args.video is None:
@@ -302,6 +303,7 @@ def main(argv=None) -> int:
                 game, vision, engine, arm,
                 robot_color=args.robot_color == "white",
                 capture_slots=slots,
+                reserve=config.reserve_pieces() if args.arm != "mock" else None,
                 min_confidence=args.min_confidence,
                 observation_timeout=args.observation_timeout,
                 wait_for_expected_position=video is None or args.experimental_vision,
