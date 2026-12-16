@@ -133,7 +133,7 @@ def test_partial_capture_failure_keeps_logical_position_and_stops():
     arm = FailingArm(game.board)
     controller = GameController(
         game, FakeVision(arm), ScriptedEngine("e4d5"), arm,
-        robot_color=chess.WHITE, capture_slots=("taken",),
+        robot_color=chess.WHITE, capture_slots=("taken",), allow_manual_reply=True,
     )
     assert controller.step() is GameState.ERROR
     assert "GRIP_FAILURE" in controller.error
@@ -142,6 +142,50 @@ def test_partial_capture_failure_keeps_logical_position_and_stops():
     assert not game.history
     assert controller.step() is GameState.ERROR
     assert len(arm.log) == 2
+
+
+@pytest.mark.parametrize("blocked", ["slot", "trajectory"])
+def test_manual_reply_on_preflight_failure_waits_for_exact_camera_changes(blocked):
+    game = ChessGame("4k3/8/8/3p4/4P3/8/8/4K3 w - - 0 1")
+    arm = MockArm(game.board)
+    vision = FakeVision(arm)
+    engine = ScriptedEngine("e4d5")
+
+    def preflight(plan):
+        assert blocked == "trajectory"
+        raise ValueError("Недоступная траектория")
+
+    slots = ("taken",) if blocked == "trajectory" else ()
+    controller = GameController(
+        game, vision, engine, arm, robot_color=chess.WHITE, capture_slots=slots,
+        preflight=preflight, require_approval=True, allow_manual_reply=True,
+    )
+    assert controller.step() is GameState.AWAIT_MANUAL
+    assert controller.proposal is None and controller.manual_reason
+    assert controller.pending_move.uci() == "e4d5"
+    assert controller.step(approve_robot=True) is GameState.AWAIT_MANUAL
+    assert controller.problem_squares == {"e4"}
+    arm.pieces[chess.D5] = arm.pieces.pop(chess.E4)
+    vision.report_changes = False
+    assert controller.step() is GameState.AWAIT_MANUAL
+    assert controller.problem_squares == {"d5", "e4"}
+    vision.report_changes = True
+    assert controller.step() is GameState.WAIT_HUMAN
+    assert not arm.log and not controller.problem_squares and not controller.manual_reason
+    assert controller.free_slots == slots
+    assert len(engine.positions) == len(game.history) == 1
+    assert controller.pending_move is None
+
+
+def test_illegal_engine_move_cannot_be_confirmed_manually():
+    game = ChessGame()
+    arm = MockArm(game.board)
+    controller = GameController(
+        game, FakeVision(arm), ScriptedEngine("a1h8"), arm,
+        robot_color=chess.WHITE, allow_manual_reply=True,
+    )
+    assert controller.step() is GameState.ERROR
+    assert not arm.log and controller.pending_move is None
 
 
 @pytest.mark.parametrize("problem", [None, "occupancy", "changes"])

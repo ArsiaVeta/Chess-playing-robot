@@ -123,8 +123,10 @@ class WorkbenchGame:
                 self.game, self.vision, self.engine, arm, robot_color=settings.robot_color,
                 capture_slots=slots, reserve=reserve, min_confidence=camera.min_confidence,
                 observation_timeout=camera.timeout, wait_for_expected_position=True,
-                wait_for_robot_position=not physical, auto_verify_robot=physical,
+                wait_for_robot_position=True, auto_verify_robot=physical,
                 require_approval=physical and confirm_moves,
+                preflight=(lambda plan: self._check_plan(arm, plan)) if physical else None,
+                allow_manual_reply=physical,
                 before_robot_move=lambda plan: self._prepare(arm, plan, physical),
                 human_move_detector=lambda board, before, after: self._detect(
                     board, before, after, camera.min_confidence,
@@ -134,12 +136,18 @@ class WorkbenchGame:
             self.source.close()
             raise
 
+    def _check_plan(self, arm, plan):
+        if self.cancelled.is_set():
+            raise RuntimeError("Партия остановлена")
+        arm.sync_position(self.game.board)
+        arm.validate_actions(plan.actions)
+
     def _prepare(self, arm, plan, physical):
         if self.cancelled.is_set():
             raise RuntimeError("Партия остановлена")
         if physical:
-            arm.sync_position(self.game.board)
-            arm.validate_actions(plan.actions)
+            if self.controller.require_approval:
+                self._check_plan(arm, plan)
         else:
             arm.pieces = self.game.board.piece_map()
         self.instructions = [f"Ответ: {self.game.board.san(plan.move)} ({plan.move.uci()})"]
@@ -169,7 +177,14 @@ class WorkbenchGame:
             self.explicit_move = chess.Move.from_uci(move) if move else None
             try:
                 state = self.controller.step(approve_robot=approve_robot)
-                if state == GameState.AWAIT_APPROVAL:
+                if state == GameState.AWAIT_MANUAL:
+                    move = self.controller.pending_move
+                    self.instructions = [
+                        "Движение заблокировано. " + self.controller.manual_reason,
+                        f"Переставьте фигуры вручную по ходу {self.game.board.san(move)} ({move.uci()}).",
+                        "Оставьте слоты и резерв руки без изменений. Уберите руки и проверьте ответ по камере.",
+                    ]
+                elif state == GameState.AWAIT_APPROVAL:
                     plan = self.controller.proposal
                     self.instructions = [f"Предложен ответ {self.game.board.san(plan.move)} ({plan.move.uci()}).",
                                          "Уберите руки и подтвердите движение по USB. Камера сверит расстановку ещё раз."]
@@ -178,6 +193,8 @@ class WorkbenchGame:
                             self.instructions.append(f"Снятие в слот «{action.slot}». Проверьте, что он свободен.")
                         elif isinstance(action, PlaceReservePiece):
                             self.instructions.append(f"Резервная фигура {action.piece.symbol()} в слоте «{action.slot}».")
+                elif state in (GameState.WAIT_HUMAN, GameState.FINISHED):
+                    self.instructions.clear()
                 return state
             finally:
                 self.explicit_move = None

@@ -580,6 +580,9 @@ class GamePanel(QWidget):
         engine = "Stockfish" if session.settings.use_stockfish else "Встроенный соперник"
         self.subtitle.setText(f"{engine} · вы играете за " + ("чёрных" if session.settings.robot_color else "белых"))
         if controller is not None:
+            self.board.unreachable.update(chess.parse_square(s) for s in controller.problem_squares)
+            if session.settings.mode == "robot":
+                self.subtitle.setText(self.subtitle.text() + f" · свободных слотов {len(controller.free_slots)}")
             if not controller.has_reference:
                 self.title.setText("Проверка расстановки")
                 log.append("Расставьте фигуры по FEN и проверьте начальный кадр.")
@@ -587,8 +590,10 @@ class GamePanel(QWidget):
                 self.title.setText("Подтвердите ответ руки")
                 move = controller.proposal.move
                 self.board.caution.update((move.from_square, move.to_square))
-            elif state is GameState.VERIFY_ROBOT:
-                self.title.setText("Проверка ответа по камере")
+            elif state in (GameState.AWAIT_MANUAL, GameState.VERIFY_ROBOT):
+                self.title.setText("Нужен ручной ход" if state is GameState.AWAIT_MANUAL else "Проверка ответа по камере")
+                move = controller.pending_move
+                self.board.caution.update((move.from_square, move.to_square))
             log.extend(session.instructions)
             if controller.error:
                 self.title.setText("Партия остановлена")
@@ -656,6 +661,8 @@ class GamePanel(QWidget):
         else:
             if session.controller.state is GameState.AWAIT_APPROVAL:
                 title = "Выполнить ответ по USB"
+            elif session.controller.state is GameState.AWAIT_MANUAL:
+                title = "Проверить ручной ход"
             elif session.controller.state is GameState.VERIFY_ROBOT:
                 title = "Проверить ответ"
             elif not session.controller.has_reference:

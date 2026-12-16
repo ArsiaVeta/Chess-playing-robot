@@ -19,6 +19,7 @@ class GameState(Enum):
     VERIFY_HUMAN = "VERIFY_HUMAN"
     THINKING = "THINKING"
     AWAIT_APPROVAL = "AWAIT_APPROVAL"
+    AWAIT_MANUAL = "AWAIT_MANUAL"
     EXECUTE_ROBOT = "EXECUTE_ROBOT"
     VERIFY_ROBOT = "VERIFY_ROBOT"
     ERROR = "ERROR"
@@ -64,6 +65,8 @@ class GameController:
         human_move_detector: Callable[[chess.Board, BoardObservation, BoardObservation], MoveDetection] | None = None,
         auto_verify_robot: bool = True,
         require_approval: bool = False,
+        preflight: Callable[[MovePlan], None] | None = None,
+        allow_manual_reply: bool = False,
     ):
         if not 0 <= min_confidence <= 1:
             raise ValueError("min_confidence must be between 0 and 1")
@@ -84,6 +87,10 @@ class GameController:
         self.after_robot_move = after_robot_move
         self.auto_verify_robot = auto_verify_robot
         self.require_approval = require_approval
+        self.preflight = preflight
+        self.allow_manual_reply = allow_manual_reply
+        self.manual_reason = ""
+        self.problem_squares: set[str] = set()
         self.proposal: MovePlan | None = None
         self.feedback: str = ""
         self._human_move_detector = human_move_detector
@@ -101,6 +108,14 @@ class GameController:
     @property
     def has_reference(self) -> bool:
         return self._baseline is not None
+
+    @property
+    def pending_move(self) -> chess.Move | None:
+        return self._pending_move
+
+    @property
+    def free_slots(self) -> tuple[str, ...]:
+        return tuple(self._capture_slots)
 
     def step(self, *, execute_robot: bool = True, approve_robot: bool = False) -> GameState:
         """Poll once. Disabling execution still allows verification of a pending reply."""
@@ -131,6 +146,7 @@ class GameController:
                 if not self._matches_position(self.game.board, observation, wait=True):
                     return
                 if observation.changed_squares:
+                    self.problem_squares.update(observation.changed_squares)
                     self.feedback = "До запуска изменились клетки " + ", ".join(sorted(observation.changed_squares))
                     return
                 self._execute_robot(self.proposal)
@@ -160,6 +176,9 @@ class GameController:
             self.last_detection = detection
             if detection.status is not DetectionStatus.FOUND or detection.move is None:
                 self._reliable(observation)
+                if detection.status == DetectionStatus.INVALID:
+                    self.problem_squares.update(self._baseline.occupied_squares ^ observation.occupied_squares)
+                    self.problem_squares.update(observation.changed_squares)
                 self.state = GameState.WAIT_HUMAN
                 return
             if detection.move not in self.game.board.legal_moves:
@@ -172,7 +191,22 @@ class GameController:
             if execute_robot:
                 self.state = GameState.THINKING
                 move = self.engine.choose_move(self.game.board.copy())
-                plan = plan_move(self.game.board, move, capture_slots=self._capture_slots, reserve=self._reserve)
+                if move not in self.game.board.legal_moves:
+                    raise ValueError(f"Движок предложил недопустимый ход {move}")
+                try:
+                    plan = plan_move(self.game.board, move, capture_slots=self._capture_slots, reserve=self._reserve)
+                    if self.preflight is not None:
+                        self.preflight(plan)
+                except ValueError as exc:
+                    # This path exists only before the first physical command. After any
+                    # attempted motion the result may be partial, so fail closed instead.
+                    if not self.allow_manual_reply:
+                        raise
+                    self.manual_reason = str(exc)
+                    self._pending_move = move
+                    self.last_detection = None
+                    self.state = GameState.AWAIT_MANUAL
+                    return
                 if self.require_approval:
                     self.proposal = plan
                     self.state = GameState.AWAIT_APPROVAL
@@ -210,27 +244,31 @@ class GameController:
         assert move is not None
         expected = self.game.board.copy(stack=False)
         expected.push(move)
-        if not self._matches_position(expected, observation, wait=self._wait_for_robot_position):
+        wait = self._wait_for_robot_position or self.state is GameState.AWAIT_MANUAL
+        if not self._matches_position(expected, observation, wait=wait):
             return
         changed = {
             chess.square_name(square) for square in chess.SQUARES
             if self.game.board.piece_at(square) != expected.piece_at(square)
         }
         if not changed.issubset(observation.changed_squares):
+            self.problem_squares.update(changed - observation.changed_squares)
             self.feedback = "Камера пока не подтвердила изменения на " + ", ".join(
                 sorted(changed - observation.changed_squares))
-            if not self._wait_for_robot_position:
+            if not wait:
                 raise ValueError(self.feedback)
             return
         self._confirm_observation(observation)
         self.game.push(move)
         self._pending_move = None
+        self.manual_reason = ""
         self.state = GameState.FINISHED if self.game.outcome else GameState.WAIT_HUMAN
 
     def _read_observation(self, *, initial: bool = False) -> BoardObservation | None:
         read = self.vision.get_initial_observation if initial else self.vision.get_observation
         self.last_observation_timeout = None
         self.feedback = ""
+        self.problem_squares.clear()
         try:
             return read(timeout=self.observation_timeout)
         except TimeoutError as exc:
@@ -247,6 +285,7 @@ class GameController:
         else:
             weak = sorted(s for s, score in observation.confidence.items() if score < self.min_confidence)
             if weak:
+                self.problem_squares.update(weak)
                 self.feedback = "Низкая уверенность на клетках " + ", ".join(weak)
         return not self.feedback
 
@@ -255,6 +294,7 @@ class GameController:
         actual = observation.occupied_squares
         if occupied == actual:
             return True
+        self.problem_squares.update(occupied ^ actual)
         notes = []
         if occupied - actual:
             notes.append("Не видны фигуры на " + ", ".join(sorted(occupied - actual)))

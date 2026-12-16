@@ -1422,13 +1422,14 @@ class CalibrationWindow(QMainWindow):
         if self.closing or self.game_closing or self.pending is not None or game is None or game.controller is None:
             return
         if self.game_panel.auto.isChecked() and not self.game_panel.candidates.isVisibleTo(self.game_panel):
-            if game.controller.state not in (GameState.ERROR, GameState.FINISHED, GameState.AWAIT_APPROVAL):
+            if game.controller.state in (GameState.WAIT_HUMAN, GameState.VERIFY_ROBOT):
                 self._play_turn(None)
 
     def _game_advanced(self, state):
         self.game_panel.render(self.game, state)
         status = {GameState.FINISHED: "Партия завершена.", GameState.ERROR: "Партия остановлена. Ошибка на вкладке «Игра»."}
         status[GameState.AWAIT_APPROVAL] = "Ответ рассчитан. Проверьте доску и подтвердите ход на вкладке «Игра»."
+        status[GameState.AWAIT_MANUAL] = "Рука не запущена. Выполните ответ вручную и проверьте его камерой."
         self.status.setText(status.get(state, "Действие завершено. Подробности на вкладке «Игра»."))
 
     def _finish_game(self):
