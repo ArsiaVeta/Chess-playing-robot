@@ -16,18 +16,52 @@ static bool endsWord(char c) {
   return c == '\0' || c == ';' || c == ' ' || c == '\t';
 }
 
+static const char* allowedWords(char id, int number) {
+  if (id == 'G') {
+    switch (number) {
+      case 0:
+      case 1: return RAIL ? "XYZEBF" : "XYZBF";
+      case 4: return "T";
+      case 28:
+      case 92: return "";
+    }
+  } else if (id == 'M') {
+    switch (number) {
+      case 3:
+      case 5: return "T";
+      case 665: return "XYZE";
+      case 669: return "XY";
+      case 17:
+      case 18:
+      case 106:
+      case 107:
+      case 114:
+      case 115:
+      case 400: return "";
+    }
+  }
+  return nullptr;
+}
+
 bool Command::handleGcode() {
   while (SERIALX.available()) {
     char c = SERIALX.read();
     if (c == '\r' || c == '\n') {
       message[length] = '\0';
       length = 0;
+      const char* line = skipSpaces(message);
       if (discardLine) {
         discardLine = false;
         printErr();
-      } else if (processMessage(message)) {
+      } else if (*line == '\0' || *line == ';') {
+        continue;
+      } else if (processMessage(line)) {
         return true;
       }
+      // Do not swallow a bad line and dispatch the next motion as if it
+      // belonged to a valid batch. The dispatcher will cancel the queue.
+      command.id = '?';
+      return true;
     } else if (c == '\0' || length == sizeof(message) - 1) {
       discardLine = true;
     } else if (!discardLine) {
@@ -74,19 +108,26 @@ bool Command::processMessage(const char* line) {
     return false;
   }
   long number = strtol(line, &end, 10);
-  if (number > INT_MAX || !endsWord(*end)) {
+  if (number > 32767 || !endsWord(*end)) {
     printErr();
     return false;
   }
   parsed.num = number;
+  const char* allowed = allowedWords(parsed.id, parsed.num);
+  if (!allowed) {
+    printErr();
+    return false;
+  }
 
+  unsigned int seen = 0;
   for (line = skipSpaces(end); *line != '\0' && *line != ';'; line = skipSpaces(end)) {
     char word = *line++;
-    // A word with a missing number must not become a zero coordinate.
-    if (endsWord(*line)) {
+    const char* found = strchr(allowed, word);
+    if (!found || endsWord(*line) || (seen & (1U << (found - allowed)))) {
       printErr();
       return false;
     }
+    seen |= 1U << (found - allowed);
     float value = strtod(line, &end);
     if (end == line || !endsWord(*end) || !isfinite(value)) {
       printErr();
@@ -104,6 +145,13 @@ bool Command::processMessage(const char* line) {
     }
   }
 
+  if ((parsed.id == 'G' && parsed.num == 4 && !parsed.hasT) ||
+      (parsed.id == 'G' && parsed.num <= 1 && isnan(parsed.valueX) && isnan(parsed.valueY) &&
+       isnan(parsed.valueZ) && isnan(parsed.valueE)) ||
+      (parsed.id == 'M' && parsed.num == 669 && (isnan(parsed.valueX) || isnan(parsed.valueY)))) {
+    printErr();
+    return false;
+  }
   command = parsed;
   return true;
 }

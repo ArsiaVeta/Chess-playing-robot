@@ -53,6 +53,7 @@
 #define HOME_Z_STEPPER false // "true" IF ENDSTOP IS INSTALLED
 #define HOME_E0_STEPPER false // "true" IF ENDSTOP IS INSTALLED
 #define HOME_ON_BOOT false // "true" IF HOMING REQUIRED AFTER POWER ON
+#define HOME_TIMEOUT_MS 30000UL // Per axis, includes backoff. Homing is disabled by default.
 #define HOME_DWELL 2000 // INCREASE TO SLOW DOWN HOMING SPEED
 
 //STEPPER SETTINGS:

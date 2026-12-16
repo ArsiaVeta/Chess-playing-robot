@@ -33,16 +33,55 @@ FanControl fan(FAN_PIN, FAN_DELAY);
 
 RobotGeometry geometry;
 Interpolation interpolator;
-Queue<Cmd> queue(QUEUE_SIZE);
+Queue<Cmd, QUEUE_SIZE> queue;
 Command command;
 
 const bool hasEndstops = HOME_X_STEPPER || HOME_Y_STEPPER || HOME_Z_STEPPER;
-const int angle_offset = 0;
+// Preserve the RAMPS order. A partial set of switches cannot establish XYZ.
+Endstop* const homeAxes[] = {
+  HOME_Y_STEPPER ? &endstopY : nullptr,
+  HOME_X_STEPPER ? &endstopX : nullptr,
+  HOME_Z_STEPPER ? &endstopZ : nullptr
+};
+const bool homeDirections[] = {!INVERSE_Y_STEPPER, !INVERSE_X_STEPPER, INVERSE_Z_STEPPER};
+byte homeIndex = 3;
+bool parallelX = false;
 bool positionKnown = false;
 bool motionEnabled = false;
 RampsStepper* jogAxis = nullptr;
 unsigned long dwellStarted = 0;
 unsigned long dwellMs = 0;
+bool batchFailed = false;
+#if GRIPPER == 1
+unsigned long servoStarted = 0;
+#endif
+
+struct PathCheck {
+  RobotGeometry planned;
+  Point start;
+  Point target;
+  float speed;
+  unsigned int samples;
+  unsigned int step;
+  bool active = false;
+};
+PathCheck path;
+
+void rejectCommand(const __FlashStringHelper* error) {
+  queue.clear();
+  path.active = false;
+  batchFailed = true;
+  if (error) SERIALX.println(error);
+}
+
+void finishServo() {
+#if GRIPPER == 1
+  if (servo_motor.attached()) {
+    servo_motor.detach();
+    digitalWrite(SERVO_PIN, LOW);
+  }
+#endif
+}
 
 void setStepperEnable(bool enable) {
   stepperRotate.enable(enable);
@@ -69,7 +108,7 @@ bool setReference() {
   geometry.reset();
   if (!geometry.isPathReachable(reference.xmm, reference.ymm, reference.xmm, reference.ymm, reference.zmm) ||
       !geometry.set(reference.xmm, reference.ymm, reference.zmm)) {
-    SERIALX.println(F("ERR Invalid configured reference"));
+    rejectCommand(F("ERR Invalid configured reference"));
     return false;
   }
   interpolator.setCurrentPos(reference);
@@ -92,47 +131,57 @@ void stopSteppers() {
   stepperExtruder.setPosition(stepperExtruder.getPosition());
 #endif
   jogAxis = nullptr;
+  homeIndex = 3;
+  parallelX = false;
   positionKnown = false;
   interpolator.setCurrentPos(interpolator.getPosmm());
   queue.clear();
+  path.active = false;
+  batchFailed = false;
   dwellMs = 0;
+  finishServo();
+}
+
+void nextHomeAxis() {
+  while (homeIndex < 3 && !homeAxes[homeIndex]) ++homeIndex;
+  if (homeIndex < 3) {
+    homeAxes[homeIndex]->start(homeDirections[homeIndex]);
+    return;
+  }
+  setStepperEnable(false);
+  if (HOME_X_STEPPER && HOME_Y_STEPPER && HOME_Z_STEPPER) {
+    positionKnown = setReference();
+    if (positionKnown) SERIALX.println(F("HOMING COMPLETE"));
+  } else {
+    SERIALX.println(F("HOMING PARTIAL. Check all axes and set G92 manually."));
+  }
 }
 
 void homeSequence() {
   if (!hasEndstops) {
-    SERIALX.println(F("ERR G28 requires endstops. Set the reference with G92."));
+    rejectCommand(F("ERR G28 requires endstops. Set the reference with G92."));
     return;
   }
-
-  stopSteppers();
-#if USE_UNO
-  if (HOME_Y_STEPPER && HOME_X_STEPPER) {
-    while (!endstopY.state() || !endstopX.state()) {
-      endstopY.oneStepToEndstop(!INVERSE_Y_STEPPER);
-      endstopX.oneStepToEndstop(!INVERSE_X_STEPPER);
-    }
-    endstopY.homeOffset(!INVERSE_Y_STEPPER);
-    endstopX.homeOffset(!INVERSE_X_STEPPER);
-  } else {
-    setStepperEnable(true);
-    endstopY.homeOffset(!INVERSE_Y_STEPPER);
-    endstopX.homeOffset(!INVERSE_X_STEPPER);
-  }
-#else
-  if (HOME_Y_STEPPER) {
-    endstopY.home(!INVERSE_Y_STEPPER);
-  }
-  if (HOME_X_STEPPER) {
-    endstopX.home(!INVERSE_X_STEPPER);
-  }
-#endif
-  if (HOME_Z_STEPPER) {
-    endstopZ.home(INVERSE_Z_STEPPER);
-  }
+  // Clear targets but keep queued barriers. M18 cancels the entire operation.
   setStepperEnable(false);
-  positionKnown = setReference();
-  if (positionKnown) {
-    SERIALX.println(F("HOMING COMPLETE"));
+  positionKnown = false;
+  jogAxis = nullptr;
+  homeIndex = 0;
+  nextHomeAxis();
+  parallelX = USE_UNO && HOME_X_STEPPER && HOME_Y_STEPPER;
+  if (parallelX) endstopX.start(homeDirections[1]);
+}
+
+void updateHome() {
+  Endstop::Result state = homeAxes[homeIndex]->update();
+  Endstop::Result other = parallelX ? endstopX.update() : Endstop::COMPLETE;
+  if (state == Endstop::FAILED || other == Endstop::FAILED) {
+    stopSteppers();
+    rejectCommand(F("ERR Homing timed out or switch stuck. Check switches and offsets."));
+  } else if (state == Endstop::COMPLETE && other == Endstop::COMPLETE) {
+    homeIndex += parallelX ? 2 : 1;
+    parallelX = false;
+    nextHomeAxis();
   }
 }
 
@@ -180,7 +229,7 @@ void setup() {
 
 void cmdMove(const Cmd& cmd) {
   if (!motionEnabled || !positionKnown) {
-    SERIALX.println(F("ERR Reference and M17 required for G0/G1"));
+    rejectCommand(F("ERR Reference and M17 required for G0/G1"));
     return;
   }
 
@@ -193,41 +242,54 @@ void cmdMove(const Cmd& cmd) {
     !RAIL || isnan(cmd.valueE) ? current.emm : cmd.valueE
   };
 
-  if (cmd.valueF < 0 || !geometry.isPathReachable(current.xmm, current.ymm, target.xmm, target.ymm, target.zmm) ||
+  if ((cmd.valueF != 0 && (cmd.valueF < 5 || cmd.valueF > 250)) ||
+      !geometry.isPathReachable(current.xmm, current.ymm, target.xmm, target.ymm, target.zmm) ||
       (RAIL && (target.emm < 0 || target.emm > RAIL_LENGTH))) {
-    SERIALX.println(F("ERR Move outside limits or invalid feed"));
+    rejectCommand(F("ERR Move outside limits or invalid feed"));
     return;
   }
-  RobotGeometry planned = geometry;
+  path.planned = geometry;
   if (!isnan(cmd.valueB)) {
     if (!SCARA || (cmd.valueB != -1.0f && cmd.valueB != 1.0f)) {
-      SERIALX.println(F("ERR SCARA branch must be B-1 or B1"));
+      rejectCommand(F("ERR SCARA branch must be B-1 or B1"));
       return;
     }
     if (cmd.valueB != geometry.getBranch()) {
       if (!geometry.isStraightReference(current.xmm, current.ymm) ||
           fabsf(geometry.getShoulderRad()) >= 0.00001f || fabsf(geometry.getElbowRad()) >= 0.00001f) {
-        SERIALX.println(F("ERR SCARA branch change requires straight reference XY"));
+        rejectCommand(F("ERR SCARA branch change requires straight reference XY"));
         return;
       }
-      planned.setBranch((int)cmd.valueB);
+      path.planned.setBranch((int)cmd.valueB);
     }
   }
-  if (planned.hasLimits()) {
-    const float dx = target.xmm - current.xmm;
-    const float dy = target.ymm - current.ymm;
-    const float dz = target.zmm - current.zmm;
-    const unsigned int samples = max(1U, (unsigned int)ceilf(hypotf(dx, dy)));
-    for (unsigned int step = 1; step <= samples; ++step) {
-      const float part = (float)step / samples;
-      if (!planned.set(current.xmm + dx * part, current.ymm + dy * part, current.zmm + dz * part)) {
-        SERIALX.println(F("ERR SCARA path exceeds joint limits"));
-        return;
-      }
-    }
+  // Check one sample per loop so a long move cannot delay OFF. Commit the
+  // branch only when the entire segment has passed the joint checks.
+  path.start = current;
+  path.target = target;
+  path.speed = cmd.valueF;
+  path.samples = path.planned.hasLimits()
+      ? max(1U, (unsigned int)ceilf(hypotf(target.xmm - current.xmm, target.ymm - current.ymm)))
+      : 1U;
+  path.step = 0;
+  path.active = true;
+}
+
+void checkPathSample() {
+  Point point = path.target;
+  if (++path.step < path.samples) {
+    const float part = (float)path.step / path.samples;
+    point.xmm = path.start.xmm + (path.target.xmm - path.start.xmm) * part;
+    point.ymm = path.start.ymm + (path.target.ymm - path.start.ymm) * part;
+    point.zmm = path.start.zmm + (path.target.zmm - path.start.zmm) * part;
   }
-  geometry.setBranch(planned.getBranch());
-  interpolator.setInterpolation(target, cmd.valueF);
+  if (!path.planned.set(point.xmm, point.ymm, point.zmm)) {
+    rejectCommand(F("ERR SCARA path exceeds joint limits"));
+  } else if (path.step == path.samples) {
+    path.active = false;
+    geometry.setBranch(path.planned.getBranch());
+    interpolator.setInterpolation(path.target, path.speed);
+  }
 }
 
 void reportPosition() {
@@ -266,28 +328,30 @@ void cmdGripper(Cmd& cmd, bool close) {
     const int low = min((int)SERVO_GRIP_DEGREE, (int)SERVO_UNGRIP_DEGREE);
     const int high = max((int)SERVO_GRIP_DEGREE, (int)SERVO_UNGRIP_DEGREE);
     if (cmd.valueT < low || cmd.valueT > high) {
-      SERIALX.println(F("ERR Servo angle outside calibrated limits"));
+      rejectCommand(F("ERR Servo angle outside calibrated limits"));
       return;
     }
     angle = lroundf(cmd.valueT);
   }
   digitalWrite(MOTOR_IN1, close ? HIGH : LOW);
   digitalWrite(MOTOR_IN2, LOW);
-  servo_motor.write(angle - angle_offset);
+  servo_motor.write(angle);
   servo_motor.attach(SERVO_PIN);
-  delay(300);
-  servo_motor.detach();
-  digitalWrite(SERVO_PIN, LOW);
+  if (!servo_motor.attached()) {
+    rejectCommand(F("ERR Servo attach failed"));
+    return;
+  }
+  servoStarted = millis();
 #endif
 }
 
 void cmdJog(const Cmd& cmd) {
-  if (USE_UNO || motionEnabled) {
-    SERIALX.println(F("ERR Axis test on RAMPS requires normal motion off (M18)"));
+  if (USE_UNO || motionEnabled || homeIndex < 3 || servo_motor.attached() || dwellMs || !queue.isEmpty()) {
+    rejectCommand(F("ERR Axis test on RAMPS requires normal motion off (M18)"));
     return;
   }
   if (jogAxis && !jogAxis->isOnPosition()) {
-    SERIALX.println(F("ERR Axis test busy"));
+    rejectCommand(F("ERR Axis test busy"));
     return;
   }
 
@@ -317,7 +381,7 @@ void executeCommand(Cmd cmd) {
         return;
       case 4:
         if (cmd.valueT < 0 || cmd.valueT >= 2147483.0f) {
-          printErr();
+          rejectCommand(F("ERR Invalid dwell"));
         } else {
           dwellMs = cmd.valueT * 1000.0f;
           dwellStarted = millis();
@@ -328,9 +392,9 @@ void executeCommand(Cmd cmd) {
         return;
       case 92:
         if (motionEnabled || jogAxis) {
-          SERIALX.println(F("ERR Send M18 before setting the reference"));
+          rejectCommand(F("ERR Send M18 before setting the reference"));
         } else if (!isnan(cmd.valueX) || !isnan(cmd.valueY) || !isnan(cmd.valueZ) || !isnan(cmd.valueE) || !isnan(cmd.valueB)) {
-          SERIALX.println(F("ERR Use bare G92 for the configured reference"));
+          rejectCommand(F("ERR Use bare G92 for the configured reference"));
         } else {
           positionKnown = setReference();
           if (positionKnown) {
@@ -347,7 +411,7 @@ void executeCommand(Cmd cmd) {
         if (positionKnown && !jogAxis) {
           setStepperEnable(true);
         } else {
-          SERIALX.println(F("ERR Release axes with M18 and set the reference with G92"));
+          rejectCommand(F("ERR Release axes with M18 and set the reference with G92"));
         }
         return;
       case 106: fan.enable(true); return;
@@ -368,7 +432,7 @@ void executeCommand(Cmd cmd) {
         SERIALX.println((int)SERVO_UNGRIP_DEGREE);
         SERIALX.println(F("DONE M115 SCARA-USB/1"));
 #else
-        SERIALX.println(F("ERR SCARA-USB/1 requires SCARA, servo gripper and no rail"));
+        rejectCommand(F("ERR SCARA-USB/1 requires SCARA, servo gripper and no rail"));
 #endif
         return;
       case 400:
@@ -377,16 +441,16 @@ void executeCommand(Cmd cmd) {
         return;
       case 665:
         if (!SCARA || motionEnabled || jogAxis) {
-          SERIALX.println(F("ERR Set SCARA joint limits with axes disabled"));
+          rejectCommand(F("ERR Set SCARA joint limits with axes disabled"));
         } else if (!geometry.setLimits(cmd.valueX, cmd.valueY, cmd.valueZ, cmd.valueE)) {
-          SERIALX.println(F("ERR Joint limits must be ordered ranges including zero"));
+          rejectCommand(F("ERR Joint limits must be ordered ranges including zero"));
         }
         return;
       case 669:
         if (!SCARA || motionEnabled || jogAxis) {
-          SERIALX.println(F("ERR Set SCARA link lengths with axes disabled"));
+          rejectCommand(F("ERR Set SCARA link lengths with axes disabled"));
         } else if (!geometry.setLengths(cmd.valueX, cmd.valueY)) {
-          SERIALX.println(F("ERR Use M669 X<link1> Y<link2> in mm (0.001..9999)"));
+          rejectCommand(F("ERR Use M669 X<link1> Y<link2> in mm (0.001..9999)"));
         } else {
           positionKnown = false;
         }
@@ -396,7 +460,7 @@ void executeCommand(Cmd cmd) {
   SERIALX.print(F("// Unknown Cmd "));
   SERIALX.print(cmd.id);
   SERIALX.println(cmd.num);
-  printFault();
+  rejectCommand(F("ERR Unknown command"));
 }
 
 void updateMotion() {
@@ -413,7 +477,7 @@ void updateMotion() {
   Point point = interpolator.getPosmm();
   if (!geometry.set(point.xmm, point.ymm, point.zmm)) {
     stopSteppers();
-    SERIALX.println(F("ERR Invalid inverse kinematics. Axes released."));
+    rejectCommand(F("ERR Invalid inverse kinematics. Axes released."));
     return;
   }
   stepperRotate.stepToPositionRad(geometry.getRotRad());
@@ -430,12 +494,16 @@ void loop() {
     if (cmd.id == 'M' && cmd.num == 18) {
       stopSteppers();
       SERIALX.println(F("OFF"));
+    } else if (cmd.id == '?') {
+      rejectCommand(nullptr); // The parser already reported the error.
+    } else if (batchFailed && !(cmd.id == 'M' && (cmd.num == 114 || cmd.num == 115))) {
+      SERIALX.println(F("ERR Send M18 to clear failed command batch"));
     } else if (cmd.id == 'X' || cmd.id == 'Y' || cmd.id == 'Z') {
       cmdJog(cmd);
     } else if (queue.push(cmd)) {
       printOk();
     } else {
-      SERIALX.println(F("ERR Command queue full"));
+      rejectCommand(F("ERR Command queue full"));
     }
   }
 
@@ -445,11 +513,21 @@ void loop() {
       SERIALX.println(F("OK Axis test complete"));
     }
   }
-  if (motionEnabled) {
+  if (homeIndex < 3) {
+    updateHome();
+  } else if (path.active) {
+    checkPathSample();
+  } else if (motionEnabled) {
     updateMotion();
   }
-  if (!queue.isEmpty() && interpolator.isFinished() && steppersOnTarget() && millis() - dwellStarted >= dwellMs) {
-    dwellMs = 0;
+#if GRIPPER == 1
+  if (servo_motor.attached() && millis() - servoStarted >= 300UL) {
+    finishServo();
+  }
+#endif
+  if (dwellMs && millis() - dwellStarted >= dwellMs) dwellMs = 0;
+  if (!queue.isEmpty() && homeIndex == 3 && !path.active && !servo_motor.attached() &&
+      interpolator.isFinished() && steppersOnTarget() && !dwellMs) {
     executeCommand(queue.pop());
   }
 

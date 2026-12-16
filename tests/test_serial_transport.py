@@ -1,0 +1,82 @@
+from threading import Event
+
+import pytest
+
+from src.robot.scara_config import ScaraConfig
+from src.robot.scara_emulator import EmulatedSerial
+from src.robot.serial_transport import ProtocolError, SerialTransport
+
+
+@pytest.mark.parametrize("line", [
+    b"OFF\n", b"ERR lost steps\n", b"rs\n", b"!!\n", b"started\n", b"DONE M400\r\n",
+    b"POS UNKNOWN\n", b"CAP SCARA_BRANCH\n", b"\xff\n",
+])
+@pytest.mark.parametrize("poll", [True, False])
+def test_unexpected_status_between_commands_stops_before_new_command(line, poll):
+    peer = EmulatedSerial(ScaraConfig())
+    transport = SerialTransport(peer)
+    transport.probe()
+    peer._response.extend(line)
+    with pytest.raises(ProtocolError):
+        if poll:
+            transport.poll_idle()
+        else:
+            transport.command("G92")
+    assert transport.faulted and peer.commands[-1] == "M18"
+    assert "G92" not in peer.commands
+
+
+def test_partial_idle_line_cannot_be_completed_by_next_exchange():
+    peer = EmulatedSerial(ScaraConfig())
+    transport = SerialTransport(peer)
+    peer._response.extend(b"DONE M4")
+    transport.poll_idle()
+    with pytest.raises(ProtocolError, match="Unfinished"):
+        transport.command("M17")
+    assert "M17" not in peer.commands
+
+
+@pytest.mark.parametrize("payload", [
+    "M000400", "M115", "M3\x00", "G1\nM18", "M106; M107", "G1 Х1", "G1 " + "X" * 93,
+])
+def test_invalid_payload_not_written(payload):
+    peer = EmulatedSerial(ScaraConfig())
+    transport = SerialTransport(peer)
+    with pytest.raises(ValueError):
+        transport.command(payload)
+    assert not peer.commands and not transport.faulted
+
+
+@pytest.mark.parametrize("response", ["CAP SG90 65 bad", "CAP SG90 85 85", "CAP SCARA_GEOMETRY 1 nan"])
+def test_corrupt_firmware_capabilities_do_not_pass_probe(response):
+    class Faulty(EmulatedSerial):
+        def _execute(self, command):
+            return response + "\nDONE M115 SCARA-USB/1" if command == "M115" else super()._execute(command)
+
+    transport = SerialTransport(Faulty(ScaraConfig()))
+    with pytest.raises(ProtocolError):
+        transport.probe()
+    assert transport.faulted and not transport.probed
+
+
+def test_disabling_mid_command_is_not_a_completed_movement():
+    class UnexpectedOff(EmulatedSerial):
+        def _execute(self, command):
+            return "OFF" if command == "G92" else super()._execute(command)
+
+    transport = SerialTransport(UnexpectedOff(ScaraConfig()))
+    with pytest.raises(ProtocolError, match="OFF"):
+        transport.command("G92")
+    assert transport.faulted
+
+
+def test_open_can_be_cancelled_before_probe(monkeypatch):
+    import serial
+
+    peer = EmulatedSerial(ScaraConfig())
+    monkeypatch.setattr(serial, "Serial", lambda *args, **kwargs: peer)
+    cancel = Event()
+    cancel.set()
+    with pytest.raises(ProtocolError, match="cancelled"):
+        SerialTransport.open(ScaraConfig(boot_delay=60), cancel=cancel)
+    assert not peer.commands and peer.closed

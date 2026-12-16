@@ -2,23 +2,21 @@
 #define ENDSTOP_H_
 
 class Endstop {
-  public:
-    Endstop(int a_min_pin, int a_dir_pin, int a_step_pin, int a_en_pin, int a_switch_input, int a_step_offset, int a_home_dwell);
-    void home(bool dir);
-    void homeOffset(bool dir);
-    void oneStepToEndstop(bool dir);
-    bool state();
-    bool bState;
+public:
+  enum Result { RUNNING, COMPLETE, FAILED };
+  Endstop(int pin, int dir, int step, int enable, int active, int offset, int dwell);
+  void start(bool direction);
+  Result update();
 
-  private:
-    int min_pin;
-    int dir_pin;
-    int step_pin;
-    int en_pin;
-    int switch_input;
-    int home_dwell;
-    int step_offset;
-    
+private:
+  bool triggered() const;
+  int minPin, dirPin, stepPin, enablePin;
+  int switchInput, stepOffset;
+  unsigned int interval;
+  unsigned long started, lastPulse;
+  int remaining;
+  unsigned int stable;
+  bool seeking, towards;
 };
 
 #endif

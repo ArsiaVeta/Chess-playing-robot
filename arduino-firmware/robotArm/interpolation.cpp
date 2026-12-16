@@ -19,7 +19,7 @@ void Interpolation::setInterpolation(Point destination, float speed) {
     return;
   }
 
-  if (speed < 5.0f) { // F0 and omitted F use the existing automatic speed.
+  if (speed == 0.0f) { // F0 and omitted F use the existing automatic speed.
     speed = max(sqrtf(distance) * 10.0f, 5.0f);
   }
 
