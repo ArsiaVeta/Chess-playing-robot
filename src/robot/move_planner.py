@@ -19,12 +19,12 @@ def plan_move(board: chess.Board, move: chess.Move, *, capture_slots: Sequence[s
     if board.chess960:
         raise ValueError("Chess960 castling is not supported")
     actions: list[Action] = []
-    slots = iter(capture_slots)
+    slots = (slot for slot in capture_slots if isinstance(slot, str) and slot not in (reserve or {}))
 
     def remove(square: chess.Square) -> None:
         slot = next(slots, None)
         if not isinstance(slot, str) or not slot or any(isinstance(a, RemovePiece) and a.slot == slot for a in actions):
-            raise ValueError("A distinct empty capture slot is required for each removed piece")
+            raise ValueError("Для каждой снимаемой фигуры нужен отдельный свободный слот (slots) вне резерва (reserve)")
         actions.append(RemovePiece(square, slot))
 
     if board.is_capture(move):
@@ -39,7 +39,7 @@ def plan_move(board: chess.Board, move: chess.Move, *, capture_slots: Sequence[s
         slot = next((s for s, p in (reserve or {}).items()
                      if isinstance(s, str) and s and s not in used_slots and p == piece), None)
         if slot is None:
-            raise ValueError(f"No reserve piece available: {piece}")
+            raise ValueError(f"В резерве (reserve) нет нужной фигуры {piece}")
         actions.append(PlaceReservePiece(piece, slot, move.to_square))
     else:
         actions.append(MovePiece(move.from_square, move.to_square))

@@ -51,3 +51,7 @@ class Arm(ABC):
     @abstractmethod
     def execute(self, action: Action) -> ActionResult:
         """Execute one action and report its result after motion has stopped."""
+
+    def execute_step(self, action: Action, *, final: bool) -> ActionResult:
+        """Allow arms with a parking pose to defer parking until the last transfer."""
+        return self.execute(action)

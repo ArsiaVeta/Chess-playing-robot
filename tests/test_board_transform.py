@@ -1,3 +1,5 @@
+import json
+
 import cv2
 import numpy as np
 import pytest
@@ -6,6 +8,7 @@ from src.common.squares import ALL_SQUARES, square_to_image_rc
 from src.vision.board_transform import (
     check_corners,
     draw_grid,
+    find_board_corners,
     load_calibration,
     save_calibration,
     split_cells,
@@ -131,3 +134,35 @@ def test_calibration_round_trip(tmp_path):
 def test_missing_calibration_file(tmp_path):
     with pytest.raises(FileNotFoundError, match="calibrate"):
         load_calibration(tmp_path / "nope.json")
+
+
+@pytest.mark.parametrize("value", [None, [], {"corners": None}, {"image_size": [0, 800]},
+                                   {"image_size": [True, 800]}, {"image_size": ["1000", 800]},
+                                   {"image_size": [700, 800]}, {"corners": [[{}, 1]] * 4}])
+def test_malformed_calibration_is_reported_as_input_error(tmp_path, value):
+    base = {"corner_order": ["a1", "h1", "h8", "a8"], "image_size": [1000, 800], "corners": WHITE_SIDE}
+    path = tmp_path / "углы.json"
+    path.write_text(json.dumps(base | value if isinstance(value, dict) else value), encoding="utf-8-sig")
+    with pytest.raises(ValueError):
+        load_calibration(path)
+
+
+def test_bad_corners_do_not_replace_valid_calibration(tmp_path):
+    path = tmp_path / "board.json"
+    save_calibration(FLAT_CORNERS, (FLAT, FLAT), path)
+    original = path.read_bytes()
+    with pytest.raises(ValueError, match="границы"):
+        save_calibration(FLAT_CORNERS - 1, (FLAT, FLAT), path)
+    assert path.read_bytes() == original
+
+
+def test_auto_grid_uses_outer_border_of_perspective_checkerboard():
+    tiles = np.indices((8, 8)).sum(axis=0) % 2
+    board = np.kron(224 - 202 * tiles, np.ones((70, 70))).astype(np.uint8)
+    points = np.float32([(140, 617), (784, 588), (675, 84), (207, 67)])
+    matrix = cv2.getPerspectiveTransform(np.float32([(0, 560), (560, 560), (560, 0), (0, 0)]), points)
+    photo = cv2.warpPerspective(board, matrix, (960, 710), borderValue=170)
+    found = find_board_corners(cv2.cvtColor(photo, cv2.COLOR_GRAY2BGR))
+    assert np.max(np.linalg.norm(found - points, axis=1)) < 2
+    with pytest.raises(ValueError, match="сетку"):
+        find_board_corners(np.full((480, 640, 3), 140, np.uint8))

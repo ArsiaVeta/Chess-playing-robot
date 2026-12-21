@@ -116,3 +116,23 @@ def test_comparison_leaves_promotion_ambiguous():
     result = detect_move_from_comparison(board, after, scores)
     assert result.status is DetectionStatus.AMBIGUOUS
     assert len(result.candidates) == 4
+
+
+@pytest.mark.parametrize("fen", [
+    chess.STARTING_FEN,
+    "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
+    "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1",
+    "1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1",
+])
+def test_transition_masks_match_rules_for_every_legal_move(fen):
+    from src.chess_core.move_detector import _legal_transitions
+    board = chess.Board(fen)
+    original = board.fen()
+    transitions = list(_legal_transitions(board))
+    assert len(transitions) == board.legal_moves.count()
+    for move, occupied, changed in transitions:
+        after = board.copy()
+        after.push(move)
+        assert occupied == after.occupied
+        assert changed == sum(chess.BB_SQUARES[s] for s in chess.SQUARES if board.piece_at(s) != after.piece_at(s))
+    assert board.fen() == original and not board.move_stack

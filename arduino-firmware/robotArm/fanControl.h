@@ -9,6 +9,7 @@ public:
   void update();
 private:
   bool state;
+  bool cooling = false;
   int pin;
   unsigned long fan_delay;
   unsigned long disabledAt;

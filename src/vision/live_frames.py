@@ -26,6 +26,8 @@ class LiveCameraFrames:
                     if frame is None:
                         raise OSError("Камера перестала выдавать кадры")
                     with self._condition:
+                        if self._closed:
+                            return
                         self._latest = started, frame
                         self._condition.notify_all()
         except Exception as error:
@@ -50,10 +52,28 @@ class LiveCameraFrames:
                         return frame
                 self._condition.wait(remaining)
 
-    def close(self) -> None:
+    def latest(self) -> Frame | None:
+        """Return the preview frame without consuming it for move detection."""
+        with self._condition:
+            if self._closed:
+                raise OSError("Источник кадров закрыт")
+            if self._error is not None:
+                raise OSError("Не удалось получить кадр с камеры") from self._error
+            if self._latest is None:
+                return None
+            started, frame = self._latest
+            if monotonic() - started > 2.0:
+                raise TimeoutError("Камера не обновляла кадр больше двух секунд. Запустите просмотр заново.")
+            return frame
+
+    def request_stop(self) -> None:
         with self._condition:
             self._closed = True
+            self._latest = None
             self._condition.notify_all()
+
+    def close(self) -> None:
+        self.request_stop()
         self._worker.join(timeout=1.0)
         if self._worker.is_alive():
             raise TimeoutError("Камера ещё не завершила чтение кадра")

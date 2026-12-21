@@ -42,3 +42,19 @@ def test_resignation_and_new_game():
         game.push("e2e4")
     game.new_game()
     assert game.outcome is None
+
+
+def test_draw_requires_a_claim_and_new_game_resets_it():
+    game = ChessGame()
+    with pytest.raises(ValueError):
+        game.claim_draw()
+    for move in ("g1f3", "g8f6", "f3g1", "f6g8") * 2:
+        game.push(move)
+    assert game.outcome is None
+    game.claim_draw()
+    assert game.outcome.termination == chess.Termination.THREEFOLD_REPETITION
+    assert game.outcome.result() == "1/2-1/2"
+    with pytest.raises(ValueError):
+        game.undo()
+    game.new_game()
+    assert game.outcome is None

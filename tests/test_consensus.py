@@ -26,3 +26,12 @@ def test_disagreement_and_reset_require_a_new_window():
     assert not gate.accept(1, board("e4"))
     assert not gate.accept(1.25, board("e4"))
     assert gate.accept(1.5, board("e4"))
+
+
+def test_slow_camera_can_confirm_but_a_duplicate_cannot_vote_twice():
+    gate = BoardConsensus(0.5)
+    assert not gate.accept(0, board("e2"))
+    assert not gate.accept(1, board("e2"))
+    assert not gate.accept(1, board("e2"))
+    assert gate.accept(2, board("e2"))
+    assert not gate.accept(0.2, board("e2"))

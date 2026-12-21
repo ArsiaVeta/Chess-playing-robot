@@ -25,12 +25,12 @@ def main(argv=None):
     if not args.emulator and not args.confirm_reference:
         parser.error("Для USB установите руку в исходную позу и передайте --confirm-reference")
     try:
-        config = ScaraConfig.from_file(args.config)
+        config = ScaraConfig.from_file(args.config, for_hardware=not args.emulator)
         board = chess.Board(args.fen)
         if not board.is_valid():
             raise ValueError("Некорректная позиция")
         move = chess.Move.from_uci(args.move)
-        plan = plan_move(board, move, capture_slots=tuple(config.slots))
+        plan = plan_move(board, move, capture_slots=tuple(config.slots), reserve=config.reserve_pieces())
         with ExitStack() as stack:
             if args.emulator:
                 transport = SerialTransport(EmulatedSerial(config), timeout=config.timeout)
@@ -40,6 +40,7 @@ def main(argv=None):
             arm = ScaraArm(board, config, transport)
             stack.callback(arm.close)
             arm.initialize(reference_confirmed=True)
+            arm.validate_actions(plan.actions)
             for action in plan.actions:
                 result = arm.execute(action)
                 print(f"{action}: {result.status.value} {result.message}")

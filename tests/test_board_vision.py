@@ -68,6 +68,8 @@ def test_confirm_exact_older_frame_and_keep_it_after_bad_confirmation(sequence):
     vision.confirm_observation(earlier)
     with pytest.raises(ValueError, match="устарело"):
         vision.confirm_observation(replace(later))
+    with pytest.raises(ValueError, match="устарело"):
+        vision.confirm_observation(later)
 
     source.push(make_board("e4"))
     assert vision.get_observation(timeout=1).changed_squares == set()
@@ -121,6 +123,8 @@ def test_live_camera_rejects_previous_and_in_progress_reads(monkeypatch):
         for gate in release:
             gate.set()
         source.close()
+    with pytest.raises(OSError, match="закрыт"):
+        source.latest()
 
 
 

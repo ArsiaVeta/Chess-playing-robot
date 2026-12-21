@@ -70,7 +70,7 @@ class BoardVision:
         if not math.isfinite(consensus_seconds) or consensus_seconds < 0:
             raise ValueError("Интервал согласия кадров должен быть конечным неотрицательным числом")
         self._consensus = BoardConsensus(consensus_seconds, consensus_agreement) if consensus_seconds else None
-        self._corners = check_corners(corners)
+        self._corners = check_corners(corners, image_size).copy()
         self._image_size = image_size
         self._occupancy = OccupancyDetector(
             empty_board, threshold=occupancy_threshold, offset=offset,
@@ -129,7 +129,9 @@ class BoardVision:
                 frame = self._source.read()
             if frame is None:
                 raise TimeoutError("Кадры закончились до получения устойчивого наблюдения")
-            sample_time = frame.frame_id / self._video_fps if self._video_fps else monotonic()
+            sample_time = frame.frame_id / self._video_fps if self._video_fps else frame.acquired_at
+            if sample_time is None:
+                sample_time = monotonic()
             if frame.image.shape[1::-1] != self._image_size:
                 raise ValueError("Размер кадра не совпадает с размером при калибровке")
 
@@ -219,13 +221,14 @@ class BoardVision:
         if candidate is None or candidate.observation() is not observation:
             raise ValueError("Наблюдение не было выдано этим источником или уже устарело")
 
-        remaining = {key: pending for key, pending in self._pending.items() if key > observation.frame_id}
         image = candidate.image
         detector = candidate.detector
         comparator = CellComparator(image, detector.offset, compensate_lighting=detector.compensate_lighting)
         self._reference = _ConfirmedBoard(observation, image, comparator)
         self._occupancy = detector
-        self._pending = remaining
+        # Every candidate so far was measured against the old reference. Even
+        # a later frame must be sampled afresh once a move has been committed.
+        self._pending.clear()
 
     def close(self) -> None:
         self._closed = True

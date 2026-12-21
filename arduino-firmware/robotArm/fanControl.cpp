@@ -14,6 +14,7 @@ FanControl::FanControl(int aPin, int aFanDelay) {
 void FanControl::enable(bool value) {
   if (value) {
     state = true;
+    cooling = false;
     digitalWrite(pin, HIGH);
   } else {
     disable();
@@ -21,13 +22,16 @@ void FanControl::enable(bool value) {
 }
 
 void FanControl::disable() {
+  if (!state) return;
   state = false;
+  cooling = true;
   disabledAt = millis();
   update();
 }
 
 void FanControl::update() {
-  if (!state && millis() - disabledAt >= fan_delay) {
+  if (cooling && millis() - disabledAt >= fan_delay) {
+    cooling = false;
     digitalWrite(pin, LOW);
   }
 }

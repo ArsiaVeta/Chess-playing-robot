@@ -10,6 +10,7 @@ from src.vision.board_transform import (
     CORNER_ORDER,
     check_corners,
     draw_grid,
+    read_image,
     save_calibration,
     warp_board,
 )
@@ -38,8 +39,9 @@ def _render(image: np.ndarray, points: list[tuple[float, float]], scale: float) 
 
 
 def run(image_path: Path, output: Path) -> int:
-    image = cv2.imread(str(image_path))
-    if image is None:
+    try:
+        image = read_image(image_path)
+    except (OSError, cv2.error):
         print(f"Не удалось открыть изображение: {image_path}", file=sys.stderr)
         return 1
     height, width = image.shape[:2]
@@ -77,7 +79,7 @@ def run(image_path: Path, output: Path) -> int:
                 return 1
             if key == ord("s") and len(points) == 4:
                 try:
-                    check_corners(points)
+                    check_corners(points, (width, height))
                 except ValueError as error:
                     print(error, file=sys.stderr)
                     continue

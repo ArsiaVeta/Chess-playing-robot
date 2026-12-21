@@ -44,6 +44,8 @@ class BoardObservation:
             raise ValueError(f"frame_id должен быть целым >= 0, получено {self.frame_id!r}")
         if isinstance(self.timestamp, bool) or not isinstance(self.timestamp, (int, float)):
             raise TypeError(f"timestamp должен быть числом, получено {self.timestamp!r}")
+        if not math.isfinite(self.timestamp):
+            raise ValueError("timestamp должен быть конечным числом")
 
         object.__setattr__(self, "occupied", MappingProxyType(dict(occupied)))
         object.__setattr__(

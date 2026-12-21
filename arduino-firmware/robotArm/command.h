@@ -11,7 +11,10 @@ struct Cmd {
   float valueZ;
   float valueF;
   float valueE;
-  float valueT; 
+  float valueT;
+  bool hasT;
+  float valueB;
+  uint16_t sequence; // 0 for an unnumbered legacy command
 };
 
 class Command {
@@ -19,11 +22,11 @@ class Command {
     bool handleGcode();
     bool processMessage(const char* line);
     Cmd getCmd() const;
-  private: 
-    char message[96];
+  private:
+    char message[96 + 11]; // @NNNN:<up to 95 ASCII bytes>*CCCC
     byte length = 0;
     bool discardLine = false;
-    Cmd command = {'\0', 0, NAN, NAN, NAN, 0, NAN, 0};
+    Cmd command = {'\0', 0, NAN, NAN, NAN, 0, NAN, 0, false, NAN, 0};
 };
 
 void printErr();
