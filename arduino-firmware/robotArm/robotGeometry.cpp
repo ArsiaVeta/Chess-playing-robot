@@ -173,3 +173,21 @@ void RobotGeometry::reset() {
 float RobotGeometry::getShoulderRad() const {
   return low + HALF_PI;
 }
+
+// Forward kinematics for direct STEP moves. Near extension, converting a
+// rounded Cartesian endpoint back through IK can lose several microsteps.
+bool RobotGeometry::setMotorPose(float s, float e, float height, float &x, float &y) {
+  if (fabsf(e) >= PI || (shoulderLimited && (s < shoulderMin || s > shoulderMax)) ||
+      (elbowLimited && (e < elbowMin || e > elbowMax))) return false;
+  const float a = link1 + link2 * cosf(e), b = link2 * sinf(e);
+  x = a * cosf(s) - b * sinf(s);
+  y = a * sinf(s) + b * cosf(s);
+  polar = s + atan2f(b, a);
+  hasPrevious = true;
+  low = s - HALF_PI;
+  elbow = e;
+  high = e + (33.0f / 62.0f) * low;
+  rot = TWO_PI * height / LEAD;
+  if (e != 0) branch = e > 0 ? 1 : -1;
+  return true;
+}

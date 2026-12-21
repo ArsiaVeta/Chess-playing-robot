@@ -19,6 +19,7 @@ class EmulatedSerial:
         self.elbow_limits = None
         self.servo_angle: int | None = None
         self.closed = False
+        self.endstop_levels = (1, 1, 1)
         self.commands = []
         self._response = bytearray()
         self._input = bytearray()
@@ -45,9 +46,12 @@ class EmulatedSerial:
         if "\x00" in command:
             return "rs"
         if command == "M115":
-            return (f"CAP SCARA_BRANCH\nCAP SCARA_LIMITS\nCAP SCARA_GEOMETRY_CONFIG\n"
+            return (f"CAP SCARA_ENDSTOPS\nCAP SCARA_BRANCH\nCAP SCARA_LIMITS\nCAP SCARA_GEOMETRY_CONFIG\n"
                     f"CAP SCARA_GEOMETRY {self.config.link1:.3f} {self.config.link2:.3f}\n"
                     "CAP SG90 65 95\nDONE M115 SCARA-USB/1")
+        if command == "M119":
+            x, y, z = self.endstop_levels
+            return f"ENDSTOP X{x} Y{y} Z{z}"
         if command == "M400":
             return "DONE M400"
         if command == "M18":

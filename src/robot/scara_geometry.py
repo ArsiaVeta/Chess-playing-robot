@@ -122,3 +122,32 @@ def check_joint_path(points, link1, link2, branch, *, start_shoulder=None,
                 _check_posts(posts, previous, current, link1, angles_at)
                 previous = current
     return largest, shoulder
+
+
+def check_shoulder_scan(config, span):
+    """Straight arm swept around the shoulder, including uncertainty at startup."""
+    if config.shoulder_limits and (config.shoulder_limits[0] > -span or config.shoulder_limits[1] < span):
+        raise ValueError(f"Поиск плеча требует свободного диапазона ±{span}°")
+    for name, (x, y, radius, *scope) in config.posts.items():
+        limit = math.radians(span)
+        angle = max(-limit, min(limit, math.atan2(y, x)))
+        start = config.link1 if scope == ["second"] else 0
+        end = config.link1 if scope == ["first"] else config.link1 + config.link2
+        c, s = math.cos(angle), math.sin(angle)
+        if _distance_squared(x, y, c*start, s*start, c*end, s*end) <= radius**2:
+            raise ValueError(f"Поиск плеча пересекает зону стойки «{name}»")
+
+
+def check_elbow_scan(config):
+    if config.elbow_limits and (config.elbow_limits[0] > -20 or config.elbow_limits[1] < 20):
+        raise ValueError("Для поиска локтя нужен диапазон ±20°")
+    # Shoulder within 4 degrees, relative elbow within 20. Bound the second
+    # link by a sector around the nominal joint, enlarged for joint travel.
+    reach = config.link1 * math.radians(4)
+    for name, (x, y, radius, *scope) in config.posts.items():
+        if scope == ["first"]:
+            continue
+        angle = max(-math.radians(24), min(math.radians(24), math.atan2(y, x-config.link1)))
+        if _distance_squared(x, y, config.link1, 0, config.link1 + config.link2*math.cos(angle),
+                             config.link2*math.sin(angle)) <= (radius+reach)**2:
+            raise ValueError(f"Поиск локтя пересекает зону стойки «{name}»")

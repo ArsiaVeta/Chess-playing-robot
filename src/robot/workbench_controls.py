@@ -8,14 +8,14 @@ import chess
 import chess.pgn
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QApplication, QCheckBox, QComboBox, QGroupBox, QHeaderView, QDoubleSpinBox, QFileDialog, QFormLayout,
     QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
     QPushButton, QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from src.chess_core.engine import EngineConfig
 from src.controller.game_controller import GameState
-from src.robot.scara_config import FIRMWARE_Z_MAX, FIRMWARE_Z_MIN, PieceHeights
+from src.robot.scara_config import FIRMWARE_Z_MIN, PieceHeights
 from src.robot.workbench_settings import GameSettings
 from src.robot.workbench_ui import BoardView
 
@@ -33,19 +33,19 @@ def attach_button(layout, label, callback):
 class HeightFields(QWidget):
     def __init__(self, config, current_z=None):
         super().__init__()
-        layout = QVBoxLayout(self)
+        layout = QHBoxLayout(self)
+        coordinate = QGroupBox("Ход и рабочие высоты")
+        layout.addWidget(coordinate, 4)
+        left = QVBoxLayout(coordinate)
+        hint = QLabel("Верхний датчик   •   Z = 0 мм\nZ+ поднимает руку, Z− опускает.")
+        hint.setWordWrap(True)
+        left.addWidget(hint)
         form = QFormLayout()
-        self.direction = QComboBox()
-        self.direction.addItem("Z+ вверх", True)
-        self.direction.addItem("Z− вверх", False)
-        self.direction.setCurrentIndex(self.direction.findData(config.z_positive_up))
-        form.addRow("Направление подъёма", self.direction)
-
+        self.current_buttons = []
         self.fields = {}
         self.config = config
         for key, title, value in (
-            ("min_z", "Минимальная координата Z", config.lower_z),
-            ("max_z", "Максимальная координата Z", config.upper_z),
+            ("min_z", "Нижний предел", config.lower_z),
             ("travel_z", "Z переноса", config.travel_z),
             ("grip_z", "Общая Z захвата", config.grip_z),
             ("release_z", "Общая Z отпускания", config.release_z),
@@ -53,91 +53,75 @@ class HeightFields(QWidget):
         ):
             field = QDoubleSpinBox()
             field.setDecimals(3)
-            limits = (0, 100) if key == "clearance" else (FIRMWARE_Z_MIN, FIRMWARE_Z_MAX)
+            limits = (0, 100) if key == "clearance" else (FIRMWARE_Z_MIN, -0.001 if key == "min_z" else 0)
             field.setRange(*limits)
             field.setSuffix(" мм")
             field.setValue(value)
             self.fields[key] = field
             row = QHBoxLayout()
             row.addWidget(field)
-            if current_z is not None and key in ("travel_z", "grip_z", "release_z"):
-                attach_button(row, "Из текущей Z", lambda checked=False, spin=field: spin.setValue(current_z))
+            if key != "clearance":
+                button = attach_button(row, "Из Z", lambda checked=False, spin=field: spin.setValue(self.current_z))
+                button.setToolTip("Скопировать текущую координату руки")
+                self.current_buttons.append(button)
             form.addRow(title, row)
-        layout.addLayout(form)
-        self.order = QLabel()
-        self.order.setWordWrap(True)
-        self.direction.currentIndexChanged.connect(self._show_order)
-        self._show_order()
-        layout.addWidget(self.order)
-        layout.addWidget(QLabel("Пустые поля Z используют общие высоты. Высота фигуры задаёт препятствие при переносе."))
+        left.addLayout(form)
+        self.current = QLabel()
+        left.addWidget(self.current)
+        self.set_current(current_z)
+        self.rehome = QCheckBox("Искать референс после хода")
+        self.rehome.setChecked(config.rehome_after_move)
+        left.addWidget(self.rehome)
+        hint = QLabel("Рука повторит режим подключения без поиска Z. При ручном режиме просто вернётся в ноль. "
+                      "Точка ожидания не используется. Освободите дугу поиска.")
+        hint.setWordWrap(True)
+        hint.setObjectName("muted")
+        left.addWidget(hint)
+        left.addStretch()
+        order = QLabel("Захват ≤ отпускание < перенос ≤ 0.\nНижний предел задайте по измеренному ходу с запасом до упора.")
+        order.setWordWrap(True)
+        left.addWidget(order)
+        pieces = QGroupBox("Высоты фигур")
+        layout.addWidget(pieces, 5)
+        right = QVBoxLayout(pieces)
+        note = QLabel("Все значения в мм. Оставьте ячейку пустой, чтобы использовать общую высоту захвата или отпускания.")
+        note.setWordWrap(True)
+        right.addWidget(note)
         self.pieces = QTableWidget(6, 3)
         self.pieces.setVerticalHeaderLabels(tuple(PIECE_NAMES.values()))
         self.pieces.setHorizontalHeaderLabels(("Высота, мм", "Z захвата, мм", "Z отпускания, мм"))
-        self.pieces.horizontalHeader().setStretchLastSection(True)
+        self.pieces.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.pieces.setMinimumHeight(232)
         for row, key in enumerate(PIECE_NAMES):
             profile = config.piece_heights.get(key, PieceHeights())
             for col, value in enumerate((profile.height, profile.grip_z, profile.release_z)):
                 self.pieces.setItem(row, col, QTableWidgetItem("" if value is None else str(value)))
-        layout.addWidget(self.pieces)
+        right.addWidget(self.pieces)
 
-    def _show_order(self):
-        self.order.setText(
-            "Z захвата ≤ Z отпускания < Z переноса." if self.direction.currentData()
-            else "Z переноса < Z отпускания ≤ Z захвата."
-        )
+    def set_current(self, z):
+        self.current_z = z
+        self.current.setText("Текущая Z недоступна до референса" if z is None else f"Текущая Z   {z:g} мм")
+        for button in self.current_buttons:
+            button.setEnabled(z is not None)
 
     def values(self):
         result = {key: field.value() for key, field in self.fields.items()}
-        used_z = (0.0, result["travel_z"], result["grip_z"], result["release_z"])
-        for key, bound in (("min_z", min(used_z)), ("max_z", max(used_z))):
-            if getattr(self.config, key) is None and result[key] == bound:
-                result[key] = None
+        if self.current_z is not None and not result["min_z"] <= self.current_z <= 0:
+            raise ValueError("Текущая Z выходит за новый предел. Сначала поднимите руку.")
         pieces = {}
         for row, key in enumerate(PIECE_NAMES):
             text = [self.pieces.item(row, col).text().strip() for col in range(3)]
             if any(text):
                 pieces[key] = PieceHeights(*(float(value.replace(",", ".")) if value else None for value in text))
-        return result | {"z_positive_up": self.direction.currentData(), "piece_heights": pieces}
+        return result | {"rehome_after_move": self.rehome.isChecked(), "z_positive_up": True, "max_z": 0.0, "piece_heights": pieces}
 
 
-class HeightSettings(QDialog):
-    def __init__(self, config, parent, current_z=None):
-        super().__init__(parent)
-        self.config = config
-        self.current_z = current_z
-        self.setWindowTitle("Высоты Z")
-        self.resize(655, 575)
-        layout = QVBoxLayout(self)
-        self.heights = HeightFields(config, current_z)
-        layout.addWidget(self.heights)
-        self.error = QLabel()
-        self.error.setWordWrap(True)
-        layout.addWidget(self.error)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-
-    def accept(self):
-        try:
-            config = replace(self.config, **self.heights.values())
-            if self.current_z is not None and not config.lower_z <= self.current_z <= config.upper_z:
-                raise ValueError(f"В пределах Z должна оставаться текущая координата {self.current_z:g} мм.")
-        except ValueError as error:
-            self.error.setText(str(error))
-            return
-        self.config = config
-        super().accept()
-
-
-class ArmSettings(QDialog):
+class ArmSettings(QWidget):
     def __init__(self, config, parent):
         super().__init__(parent)
-        self.setWindowTitle("Рабочая область и фигуры")
-        self.resize(655, 565)
         self.config = config
         layout = QVBoxLayout(self)
-        tabs = QTabWidget()
+        self.tabs = tabs = QTabWidget()
         layout.addWidget(tabs)
         geometry = QWidget()
         form = QFormLayout(geometry)
@@ -162,7 +146,8 @@ class ArmSettings(QDialog):
         tabs.addTab(geometry, "Рабочая область")
 
         self.heights = HeightFields(config)
-        tabs.addTab(self.heights, "Высоты Z и фигуры")
+        tabs.insertTab(0, self.heights, "Ось Z и фигуры")
+        tabs.setCurrentIndex(0)
 
         slots = QWidget()
         slot_layout = QVBoxLayout(slots)
@@ -216,13 +201,16 @@ class ArmSettings(QDialog):
         mechanics_layout.addLayout(post_actions)
         tabs.addTab(mechanics, "Пределы и стойки")
 
+        bar = QHBoxLayout()
         self.error = QLabel()
         self.error.setWordWrap(True)
-        layout.addWidget(self.error)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        bar.addWidget(self.error, 1)
+        self.reset = QPushButton("Отменить правки")
+        bar.addWidget(self.reset)
+        self.apply = QPushButton("Применить и сохранить")
+        self.apply.setProperty("role", "primary")
+        bar.addWidget(self.apply)
+        layout.addLayout(bar)
 
     def _remove_slot(self):
         self._remove_row(self.slots)
@@ -252,40 +240,35 @@ class ArmSettings(QDialog):
     def _float(text):
         return float(text.replace(",", "."))
 
-    def accept(self):
-        try:
-            slots, reserve = {}, {}
-            for row in range(self.slots.rowCount()):
-                name, x, y, symbol = [self._text(self.slots, row, col) for col in range(4)]
-                if not any((name, x, y, symbol)):
-                    continue
-                if not name or name in slots:
-                    raise ValueError("У слотов должны быть разные непустые имена")
-                slots[name] = self._float(x), self._float(y)
-                if symbol:
-                    reserve[name] = symbol
-            limits = {}
-            for key, fields in self.joint_fields.items():
-                values = [field.text().strip() for field in fields]
-                if any(values) and not all(values):
-                    raise ValueError("Для каждого сустава задайте обе границы угла.")
-                limits[key] = tuple(map(self._float, values)) if all(values) else None
-            posts = {}
-            for row in range(self.posts.rowCount()):
-                name, x, y, radius = [self._text(self.posts, row, col) for col in range(4)]
-                if not any((name, x, y, radius)):
-                    continue
-                if not all((name, x, y, radius)) or name in posts:
-                    raise ValueError("Введите уникальное имя стойки, X, Y и радиус с запасом.")
-                dimensions = tuple(map(self._float, (x, y, radius)))
-                scope = self.posts.cellWidget(row, 4).currentData()
-                posts[name] = dimensions if scope == "both" else (*dimensions, scope)
-            self.config = replace(self.config, **{key: field.value() for key, field in self.fields.items()},
-                                  slots=slots, reserve=reserve, posts=posts, **self.heights.values(), **limits)
-        except ValueError as error:
-            self.error.setText(str(error))
-            return
-        super().accept()
+    def values(self):
+        slots, reserve = {}, {}
+        for row in range(self.slots.rowCount()):
+            name, x, y, symbol = [self._text(self.slots, row, col) for col in range(4)]
+            if not any((name, x, y, symbol)):
+                continue
+            if not name or name in slots:
+                raise ValueError("У слотов должны быть разные непустые имена")
+            slots[name] = self._float(x), self._float(y)
+            if symbol:
+                reserve[name] = symbol
+        limits = {}
+        for key, fields in self.joint_fields.items():
+            values = [field.text().strip() for field in fields]
+            if any(values) and not all(values):
+                raise ValueError("Для каждого сустава задайте обе границы угла.")
+            limits[key] = tuple(map(self._float, values)) if all(values) else None
+        posts = {}
+        for row in range(self.posts.rowCount()):
+            name, x, y, radius = [self._text(self.posts, row, col) for col in range(4)]
+            if not any((name, x, y, radius)):
+                continue
+            if not all((name, x, y, radius)) or name in posts:
+                raise ValueError("Введите уникальное имя стойки, X, Y и радиус с запасом.")
+            dimensions = tuple(map(self._float, (x, y, radius)))
+            scope = self.posts.cellWidget(row, 4).currentData()
+            posts[name] = dimensions if scope == "both" else (*dimensions, scope)
+        return replace(self.config, **{key: field.value() for key, field in self.fields.items()},
+                              slots=slots, reserve=reserve, posts=posts, **self.heights.values(), **limits)
 
 
 class GamePanel(QWidget):
@@ -306,7 +289,7 @@ class GamePanel(QWidget):
         form = QFormLayout(self.setup)
         self.mode = QComboBox()
         for label, value in (("Игра на экране", "screen"), ("Доска и камера · ответ вручную", "camera"),
-                             ("Доска, камера и рука", "robot")):
+                             ("Доска, камера и рука", "robot"), ("Ручной ввод + рука (USB)", "manual_robot")):
             self.mode.addItem(label, value)
         self.mode.setCurrentIndex(max(0, self.mode.findData(settings.mode)))
         self.color = QComboBox()
@@ -413,9 +396,9 @@ class GamePanel(QWidget):
         self._preview()
 
     def _mode_changed(self):
-        screen = self.mode.currentData() == "screen"
-        self.confirm_moves.setVisible(self.mode.currentData() == "robot")
-        self.auto.setVisible(not screen)
+        mode = self.mode.currentData()
+        self.confirm_moves.setVisible(mode in ("robot", "manual_robot"))
+        self.auto.setVisible(mode in ("camera", "robot"))
         for field in (self.path, self.think_time, self.depth):
             field.setEnabled(self.fish.isChecked())
         self._preview()
@@ -439,6 +422,7 @@ class GamePanel(QWidget):
         self.copy_fen.setEnabled(True)
         self.title.setText("Вы играете за " + ("чёрных" if self.board.flipped else "белых"))
         self.subtitle.setText({
+            "manual_robot": "Сделайте ход на доске, уберите руки и щёлкните фигуру и клетку назначения или введите ход. Рука выполнит ответ без проверки камерой.",
             "screen": "После старта выберите фигуру и клетку или введите ход. Рука и камера не используются.",
             "camera": "Делайте ходы на доске за обе стороны. Камера проверит расстановку.",
             "robot": "Проверьте карту, высоты и камеру. Ответ соперника выполнит реальная рука.",
@@ -578,7 +562,7 @@ class GamePanel(QWidget):
         self.selection = None
         board = session.game.board
         controller = session.controller
-        self.active_board = board if controller is None else None
+        self.active_board = board if not session.settings.uses_camera else None
         self._draw(board)
         outcome = session.game.outcome
         self._record(session, outcome)
@@ -594,9 +578,9 @@ class GamePanel(QWidget):
         self.subtitle.setText(f"{engine} · вы играете за " + ("чёрных" if session.settings.robot_color else "белых"))
         if controller is not None:
             self.board.unreachable.update(chess.parse_square(s) for s in controller.problem_squares)
-            if session.settings.mode == "robot":
+            if session.settings.uses_arm:
                 self.subtitle.setText(self.subtitle.text() + f" · свободных слотов {len(controller.free_slots)}")
-            if not controller.has_reference:
+            if session.settings.uses_camera and not controller.has_reference:
                 self.title.setText("Проверка расстановки")
                 log.append("Расставьте фигуры по FEN и проверьте начальный кадр.")
             elif state is GameState.AWAIT_APPROVAL:
@@ -644,8 +628,8 @@ class GamePanel(QWidget):
         self.setup.setEnabled(idle and not active)
         self.finish.setVisible(active)
         self.finish.setEnabled(active)
-        self.live_auto.setVisible(active and not screen)
-        self.move.setVisible(screen)
+        self.live_auto.setVisible(active and session.settings.uses_camera)
+        self.move.setVisible(active and not session.settings.uses_camera)
         self.turn.setVisible(active)
         for action in (self.undo, self.draw, self.resign):
             action.setVisible(screen)
@@ -675,7 +659,11 @@ class GamePanel(QWidget):
             if session.controller.state is GameState.AWAIT_APPROVAL:
                 title = "Выполнить ответ по USB"
             elif session.controller.state is GameState.AWAIT_MANUAL:
-                title = "Проверить ручной ход"
+                title = "Проверить ручной ход" if session.settings.uses_camera else "Подтвердить ручной ответ"
+            elif not session.settings.uses_camera:
+                human = session.game.turn != session.settings.robot_color
+                self.move.setEnabled(human and not finished)
+                title = "Отправить ход" if human else "Рассчитать ответ"
             elif session.controller.state is GameState.VERIFY_ROBOT:
                 title = "Проверить ответ"
             elif not session.controller.has_reference:

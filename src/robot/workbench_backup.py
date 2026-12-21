@@ -1,7 +1,7 @@
 """Move a calibration between installations without reusing device or executable paths."""
 
 from contextlib import contextmanager
-from dataclasses import asdict, replace
+from dataclasses import replace
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -57,7 +57,7 @@ def export_backup(profile, output):
         _portable(profile).save(folder / "profile.json")
         if profile.map_path:
             calibration = BoardCalibration.from_file(profile.map_path, for_hardware=True, config=profile.arm)
-            data = {"version": 1, "source": "usb", "anchors": asdict(calibration)}
+            data = calibration.map_data() | {"source": "usb"}
             # A legacy map has no verified geometry. Do not invent it during export.
             original = json.loads(Path(profile.map_path).read_text(encoding="utf-8-sig"))
             if "link_lengths_mm" in original:

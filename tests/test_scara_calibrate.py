@@ -97,3 +97,99 @@ def test_usb_calibration_can_exit_before_enabling_axes(monkeypatch, tmp_path):
     assert main(["--usb", "--config", str(config_path)]) == 0
     assert "G92" not in peer.commands and "M17" not in peer.commands
     assert not peer.enabled and peer.closed
+
+
+def test_any_three_noncollinear_squares_fit_rotated_plane():
+    original = BoardCalibration(Point(70, 30, -10), Point(126, 72, -17), Point(28, 86, -24))
+    samples = {name: original.square(chess.parse_square(name)) for name in ("b2", "d7", "h3")}
+    fitted = BoardCalibration.fit(samples)
+    assert fitted.anchors == samples
+    assert all(fitted.square(sq) == original.square(sq) for sq in chess.SQUARES)
+    with pytest.raises(ValueError, match="прямой"):
+        BoardCalibration.fit(dict(zip(("a1", "c3", "h8"), samples.values())))
+    with pytest.raises(ValueError, match="трёх"):
+        BoardCalibration.fit({"b2": original.a1, "e3": original.h1})
+
+
+def test_fourth_point_affects_grid_and_local_xy_reproduces_measurement(tmp_path):
+    points = {"a1": Point(50, 20, 2), "h1": Point(120, 20, 2),
+              "a8": Point(50, 90, 2), "h8": Point(124, 90, 6)}
+    smooth = BoardCalibration.fit(points)
+    local = BoardCalibration.fit(points, local_xy=True)
+    assert smooth.square(chess.H8) == Point(123, 90, 5)
+    assert local.square(chess.H8) == Point(124, 90, 5)
+    assert local.square(chess.G7).x > smooth.square(chess.G7).x
+    report = build_report(local, ScaraConfig())
+    assert report["fit"]["rms_xy_mm"] == pytest.approx(1)
+    assert report["cells"]["h8"]["x"] == 124
+    assert report["checks"]["checked_pairs"] == 2016
+    path = tmp_path / "many.json"
+    path.write_text(json.dumps(report))
+    assert BoardCalibration.from_file(path) == local
+    assert ScaraConfig(board_calibration=local).square(chess.H8, -9) == Point(124, 90, -9)
+
+
+def test_all_64_points_and_rejection_of_folded_or_invalid_maps(tmp_path):
+    points = {name: Point(50 + 10*(i % 8), 20 + 10*(i // 8), 0)
+              for i, name in enumerate(chess.SQUARE_NAMES)}
+    fitted = BoardCalibration.fit(points, local_xy=True)
+    assert [fitted.square(i) for i in chess.SQUARES] == list(points.values())
+    with pytest.raises(ValueError, match="порядок"):
+        BoardCalibration.fit(points | {"e4": Point(119, 80, 0)}, local_xy=True)
+    with pytest.raises(ValueError, match="одинаковые XY"):
+        BoardCalibration.fit(points | {"e4": points["h7"]})
+    for invalid in ({"local_xy": "false"}, {"anchors": fitted.map_data()["anchors"] | {"b9": vars(points["a1"])}}):
+        path = tmp_path / "invalid.json"
+        path.write_text(json.dumps(fitted.map_data() | invalid))
+        with pytest.raises(ValueError):
+            BoardCalibration.from_file(path)
+
+
+def test_xyz_map_reference_interpolation_and_reordered_json(tmp_path):
+    anchors = {"h8": Point(120, 90, -20), "a1": Point(50, 20, -23),
+               "h1": Point(120, 20, -23), "a8": Point(50, 90, -23)}
+    xyz = BoardCalibration.fit(anchors, local_xy=True, local_z=True)
+    for name, point in anchors.items():
+        assert xyz.square(chess.parse_square(name)) == point
+    assert xyz.z_offset(chess.A1) == -3 and xyz.z_offset(chess.H8) == 0
+    assert -3 < xyz.z_offset(chess.G7) < 0
+    assert xyz.square(chess.G7).z != xyz.plane(6, 6).z
+    report = build_report(xyz, ScaraConfig(min_z=-90))
+    assert report["version"] == 3 and report["diagnostics"]["a1"]["z_offset_mm"] == -3
+    path = tmp_path / "xyz.json"
+    path.write_text(json.dumps(report, sort_keys=True))
+    loaded = BoardCalibration.from_file(path)
+    assert loaded == xyz and next(iter(loaded.anchors)) == "h8"
+    path.write_text(json.dumps(report | {"z_reference": "c3"}))
+    with pytest.raises(ValueError, match="базовую"):
+        BoardCalibration.from_file(path)
+
+
+def test_xyz_move_heights_and_limits():
+    from dataclasses import replace
+    from src.robot.arm import MovePiece, RemovePiece, PlaceReservePiece
+    from src.robot.scara_config import PieceHeights
+
+    xyz = BoardCalibration.fit({"a1": Point(50, 20, -20), "h1": Point(120, 20, -22),
+                                "a8": Point(50, 90, -17)}, local_xy=True, local_z=True)
+    cfg = ScaraConfig(board_calibration=xyz, min_z=-75, travel_z=-3, grip_z=-54, release_z=-52,
+                      piece_heights={"r": PieceHeights(grip_z=-55, release_z=-53)},
+                      slots={"bin": (130, 20), "reserve": (130, 30)}, reserve={"reserve": "R"})
+    board = chess.Board(None)
+    rook = chess.Piece.from_symbol("R")
+    board.set_piece_at(chess.H1, rook)
+    peer = EmulatedSerial(cfg)
+    arm = ScaraArm(board, cfg, SerialTransport(peer))
+    arm.initialize(reference_confirmed=True)
+    move = MovePiece(chess.H1, chess.A8)
+    commands = arm.plan_trial(board, [move], xyz, speed=50)
+    assert [c.position.z for c in commands if c.stage.startswith("Спуск")] == [-57, -50]
+    assert all(c.position.z == -3 for c in commands if c.stage == "Перенос фигуры")
+    assert arm._resolve(RemovePiece(chess.H1, "bin"))[1].z == -53
+    assert arm._resolve(PlaceReservePiece(rook, "reserve", chess.A8))[0].z == -55
+    arm.config = replace(cfg, min_z=-56)
+    before = len(peer.commands)
+    with pytest.raises(ValueError, match="поправкой"):
+        arm.plan_trial(board, [move], xyz, speed=50)
+    assert len(peer.commands) == before
+    assert build_report(xyz, arm.config)["diagnostics"]["h1"]["issues"]

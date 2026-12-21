@@ -1,6 +1,6 @@
 """Coordinate calibration for the current SCARA firmware."""
 
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 import json
 import math
 from pathlib import Path
@@ -8,6 +8,7 @@ from sys import float_info
 import tomllib
 
 import chess
+import numpy as np
 
 from src.robot.scara_geometry import check_joint_path
 
@@ -39,21 +40,115 @@ class BoardCalibration:
     a1: Point
     h1: Point
     a8: Point
+    samples: tuple[tuple[str, Point], ...] = ()
+    local_xy: bool = False
+    z_reference: str | None = None
 
-    def __post_init__(self):
-        for point in (self.a1, self.h1, self.a8):
+    @property
+    def local_z(self):
+        return self.z_reference is not None
+
+    def z_offset(self, square):
+        if not self.local_z:
+            return 0.0
+        return self.square(square).z - dict(self.samples)[self.z_reference].z
+
+    @property
+    def anchors(self):
+        points = dict(self.samples) if self.samples else {k: getattr(self, k) for k in CALIBRATION_SQUARES}
+        # Editing a loaded map must keep the original height datum first.
+        if self.local_z:
+            return {self.z_reference: points[self.z_reference], **points}
+        return points
+
+    def map_data(self):
+        data = {"version": 1, "anchors": {k: asdict(v) for k, v in self.anchors.items()}}
+        if self.samples:
+            data.update(version=2, local_xy=self.local_xy)
+            if self.local_z:
+                data.update(version=3, local_z=True, z_reference=self.z_reference)
+        return data
+
+    @staticmethod
+    def _validate(points):
+        for point in points:
             if not isinstance(point, Point):
                 raise ValueError("Для калибровки нужны три точки XYZ")
             for value in (point.x, point.y, point.z):
                 if not finite_number(value) or abs(value) > 20000:
                     raise ValueError("Координаты опорных точек должны быть конечными числами")
+
+    def __post_init__(self):
+        self._validate((self.a1, self.h1, self.a8))
+        if self.local_z and (not self.local_xy or not isinstance(self.z_reference, str)
+                             or self.z_reference not in dict(self.samples)):
+            raise ValueError("Для поправок XYZ нужна измеренная базовая клетка Z")
         ux, uy = self.h1.x - self.a1.x, self.h1.y - self.a1.y
         vx, vy = self.a8.x - self.a1.x, self.a8.y - self.a1.y
         if abs(ux * vy - uy * vx) <= math.hypot(ux, uy) * math.hypot(vx, vy) * 1e-6:
-            raise ValueError("Точки a1, h1 и a8 должны быть разными и не лежать на одной прямой")
+            raise ValueError("Замеры XY должны задавать плоскость доски и не лежать на одной прямой")
+
+    @classmethod
+    def fit(cls, anchors, *, local_xy=False, local_z=False):
+        if type(local_z) is not bool or (local_z and local_xy is not True):
+            raise ValueError("Поправка Z требует локальных поправок XY")
+        if type(local_xy) is not bool or not isinstance(anchors, dict) or not anchors.keys() <= set(chess.SQUARE_NAMES):
+            raise ValueError("Неверные параметры карты или название клетки")
+        if len(anchors) < 3:
+            raise ValueError("Запишите опорные точки минимум на трёх клетках")
+        cls._validate(anchors.values())
+        if len({(p.x, p.y) for p in anchors.values()}) != len(anchors):
+            raise ValueError("Разные клетки имеют одинаковые XY. Проверьте замеры.")
+        if set(anchors) == set(CALIBRATION_SQUARES) and not local_xy:
+            return cls(**anchors)
+        samples = tuple(sorted(anchors.items()))
+        design, xyz = [], []
+        for name, point in samples:
+            square = chess.parse_square(name)
+            design.append([1, chess.square_file(square), chess.square_rank(square)])
+            xyz.append([point.x, point.y, point.z])
+        coefficients, _, rank, _ = np.linalg.lstsq(design, xyz, rcond=None)
+        if rank < 3:
+            raise ValueError("Клетки лежат на одной прямой. Добавьте клетку вне этой линии.")
+        corners = np.array([[1, 0, 0], [1, 7, 0], [1, 0, 7]]) @ coefficients
+        result = cls(*(Point(*row) for row in corners.round(10).tolist()), samples=samples, local_xy=local_xy,
+                     z_reference=next(iter(anchors)) if local_z else None)
+        if local_xy:
+            # Reject a folded grid before it can reach the motion planner.
+            grid = np.array([[p.x, p.y] for p in map(result.square, chess.SQUARES)]).reshape(8, 8, 2)
+            along, across = np.diff(grid, axis=1), np.diff(grid, axis=0)
+            orientation = np.linalg.det(coefficients[1:, :2])
+            for u in (along[:-1], along[1:]):
+                for v in (across[:, :-1], across[:, 1:]):
+                    area = u[..., 0]*v[..., 1] - u[..., 1]*v[..., 0]
+                    if np.any(area * orientation <= 0):
+                        raise ValueError("Локальные поправки меняют порядок клеток. Проверьте замеры.")
+        return result
 
     def square(self, square):
-        column, row = chess.square_file(square), chess.square_rank(square)
+        return self.at(chess.square_file(square), chess.square_rank(square))
+
+    def at(self, column, row):
+        point = self.plane(column, row)
+        if not self.local_xy or not self.samples:
+            return point
+        # Interpolate residuals, keeping the global tilt and the measured XY at anchors.
+        dx = dy = dz = total = 0.0
+        for name, measured in self.samples:
+            square = chess.parse_square(name)
+            x, y = chess.square_file(square), chess.square_rank(square)
+            distance2 = (column - x)**2 + (row - y)**2
+            if not distance2:
+                return measured if self.local_z else Point(measured.x, measured.y, point.z)
+            fitted = self.plane(x, y)
+            dx += (measured.x - fitted.x) / distance2
+            dy += (measured.y - fitted.y) / distance2
+            if self.local_z:
+                dz += (measured.z - fitted.z) / distance2
+            total += 1 / distance2
+        return Point(point.x + dx / total, point.y + dy / total, point.z + dz / total)
+
+    def plane(self, column, row):
         return Point(
             self.a1.x + (self.h1.x - self.a1.x) * column / 7 + (self.a8.x - self.a1.x) * row / 7,
             self.a1.y + (self.h1.y - self.a1.y) * column / 7 + (self.a8.y - self.a1.y) * row / 7,
@@ -65,7 +160,7 @@ class BoardCalibration:
         path = Path(path)
         with path.open(encoding="utf-8-sig") as file:
             data = json.load(file)
-        if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
+        if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] not in (1, 2, 3):
             raise ValueError("Неизвестный формат калибровки доски")
         if for_hardware and (data.get("source", "usb") != "usb" or path.name.lower().endswith(".emulator.json")):
             raise ValueError("Для движения нужна карта, записанная на реальной руке.")
@@ -78,9 +173,21 @@ class BoardCalibration:
                 raise ValueError(f"Карта рассчитана для звеньев {lengths[0]:g} и {lengths[1]:g} мм. "
                                  "Сверьте длины с профилем или заново запишите точки.")
         try:
-            return cls(**{name: Point(**data["anchors"][name]) for name in CALIBRATION_SQUARES})
+            raw = data["anchors"]
+            if not isinstance(raw, dict):
+                raise ValueError("В карте отсутствует список замеров")
+            if data["version"] == 1:
+                return cls(**{name: Point(**raw[name]) for name in CALIBRATION_SQUARES})
+            xyz = data["version"] == 3
+            if xyz:
+                base = data.get("z_reference")
+                if data.get("local_z") is not True or not isinstance(base, str) or base not in raw:
+                    raise ValueError("Проверьте базовую клетку Z в карте XYZ")
+                raw = {base: raw[base], **raw}
+            return cls.fit({name: Point(**point) for name, point in raw.items()},
+                           local_xy=data["local_xy"], local_z=xyz)
         except (KeyError, TypeError) as error:
-            raise ValueError("В калибровке нужны точки a1, h1 и a8 с полями x, y, z") from error
+            raise ValueError("В карте нужны замеры клеток с полями x, y, z и параметры расчёта") from error
 
 
 @dataclass(frozen=True)
@@ -117,8 +224,21 @@ class ScaraConfig:
     posts: dict[str, tuple[float, float, float] | tuple[float, float, float, str]] = field(default_factory=dict)
     max_z: float | None = None
     z_positive_up: bool = True
+    wait_xyz: tuple[float, float, float] | None = None
+    wait_branch: int | None = None
+    rehome_after_move: bool = False
 
     def __post_init__(self):
+        if type(self.rehome_after_move) is not bool:
+            raise ValueError("Проверьте настройку поиска после хода")
+        if self.wait_branch is not None and (
+            self.wait_xyz is None or type(self.wait_branch) is not int or self.wait_branch not in (-1, 1)
+        ):
+            raise ValueError("Проверьте ветвь локтя точки ожидания")
+        if self.wait_xyz is not None:
+            if not isinstance(self.wait_xyz, tuple) or len(self.wait_xyz) != 3:
+                raise ValueError("Для точки ожидания нужны три координаты XYZ")
+            self.check_point(Point(*self.wait_xyz))
         for name in ("piece_heights", "slots", "reserve", "posts"):
             if not isinstance(getattr(self, name), dict):
                 raise ValueError(f"В поле {name} нужен словарь значений")
@@ -262,9 +382,17 @@ class ScaraConfig:
             raise ValueError("Invalid chess square")
         if self.board_calibration is not None:
             point = self.board_calibration.square(square)
+            if self.board_calibration.local_z:
+                z = self.corrected_z(z, self.board_calibration.z_offset(square))
             return Point(point.x, point.y, z)
         return Point((3.5 - chess.square_file(square)) * self.square_size,
                      (7 - chess.square_rank(square)) * self.square_size + self.axis_to_rank8, z)
+
+    def corrected_z(self, z, offset):
+        result = round(z + offset, 3)
+        if not self.lower_z <= result <= self.upper_z or self.z_height(result) >= self.z_height(round(self.travel_z, 3)):
+            raise ValueError(f"Z с поправкой {result:g} мм выходит за пределы или достигает высоты переноса")
+        return result
 
     def slot(self, name, z):
         if name not in self.slots:

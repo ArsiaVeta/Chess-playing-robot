@@ -4,7 +4,7 @@ import pytest
 
 from src.robot.scara_config import ScaraConfig
 from src.robot.scara_emulator import EmulatedSerial
-from src.robot.serial_transport import ProtocolError, SerialTransport
+from src.robot.serial_transport import JointSearchError, ProtocolError, SerialTransport
 
 
 @pytest.mark.parametrize("line", [
@@ -131,3 +131,76 @@ def test_open_can_be_cancelled_before_probe(monkeypatch):
     with pytest.raises(ProtocolError, match="cancelled"):
         SerialTransport.open(ScaraConfig(boot_delay=60), cancel=cancel)
     assert not peer.commands and peer.closed
+
+
+@pytest.mark.parametrize("reply", ["", "ENDSTOP X0 Y2 Z0", "ENDSTOP X1 Y0 Z1\nENDSTOP X0 Y1 Z0"])
+def test_endstop_report_must_be_unique_and_binary(reply):
+    class Faulty(EmulatedSerial):
+        def _execute(self, command):
+            return reply if command == "M119" else super()._execute(command)
+
+    transport = SerialTransport(Faulty(ScaraConfig()))
+    transport.probe()
+    with pytest.raises(ProtocolError):
+        transport.command("M119")
+    assert transport.faulted
+
+
+def test_legacy_endstops_rejected_locally():
+    class Legacy(EmulatedSerial):
+        def _execute(self, command):
+            return "DONE M115 SCARA-USB/1" if command == "M115" else super()._execute(command)
+
+    peer = Legacy(ScaraConfig())
+    transport = SerialTransport(peer)
+    transport.probe()
+    with pytest.raises(ValueError):
+        transport.command("M119")
+    assert not transport.faulted and peer.commands == ["M115"]
+
+
+@pytest.mark.parametrize("failure", [
+    "ERR Joint edge outside search range", "ERR Optical edge not repeatable",
+    "ERR Optical edge too early", "ERR Optical edge missing on return",
+    "ERR Check joint flag width or starting pose",
+])
+@pytest.mark.parametrize("scan, reports, joint", [
+    ("M671", "", "Плечо"),
+    ("M672", "", "Локоть"),
+    ("M673", "ZHOME OK\n", "Локоть"),
+    ("M673", "ZHOME OK\nEHOME 710 750\n", "Плечо"),
+])
+def test_joint_search_failure_identifies_active_axis(scan, reports, joint, failure):
+    class SearchLimit(EmulatedSerial):
+        def _execute(self, command):
+            if command == scan:
+                return reports + failure
+            return super()._execute(command)
+
+    peer = SearchLimit(ScaraConfig())
+    transport = SerialTransport(peer)
+    with pytest.raises(ProtocolError, match=joint):
+        transport.command(scan)
+    assert transport.faulted and peer.commands[-1] == "M18"
+
+
+@pytest.mark.parametrize("edges, expected", [
+    ("X707 Y669", "1448 микрошагов, при обучении 1376 (разница +72, допуск ±7)"),
+    ("X830 Y618", "поправка нуля +138 микрошагов при допуске ±129"),
+])
+def test_repeat_elbow_mismatch_from_inward_edges(edges, expected):
+    class Replay(EmulatedSerial):
+        def _execute(self, command):
+            if command.startswith("M675 "):
+                return ("EEXIT 767\nETURN 807\nERETURN + 51\n"
+                        "EEXIT -695\nETURN -735\nERETURN - 43\n"
+                        "ERR Check joint flag width or starting pose")
+            return super()._execute(command)
+
+    peer = Replay(ScaraConfig())
+    transport = SerialTransport(peer)
+    transport.extended_elbow = True
+    with pytest.raises(JointSearchError) as failure:
+        transport.command(f"M675 T4 {edges} Z374 E323")
+    assert expected in str(failure.value)
+    assert transport.faulted and peer.commands[-1] == "M18"

@@ -1,6 +1,6 @@
 """Local settings shared by the desktop calibration and game panels."""
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -10,6 +10,7 @@ import tomllib
 import chess
 
 from src.chess_core.engine import EngineConfig
+from src.robot.serial_transport import valid_edges, valid_elbow_edges
 from src.robot.scara_config import PieceHeights, ScaraConfig, finite_number
 
 
@@ -83,8 +84,16 @@ class GameSettings:
     engine: EngineConfig = field(default_factory=EngineConfig)
     auto_camera: bool = False
 
+    @property
+    def uses_arm(self):
+        return self.mode in ("robot", "manual_robot")
+
+    @property
+    def uses_camera(self):
+        return self.mode in ("camera", "robot")
+
     def __post_init__(self):
-        if (self.mode not in ("screen", "robot", "camera") or not isinstance(self.fen, str)
+        if (self.mode not in ("screen", "robot", "camera", "manual_robot") or not isinstance(self.fen, str)
                 or not isinstance(self.engine, EngineConfig)
                 or any(type(flag) is not bool for flag in (self.use_stockfish, self.robot_color, self.auto_camera))):
             raise ValueError("Проверьте режим игры, цвет и настройки соперника")
@@ -98,8 +107,14 @@ class WorkbenchSettings:
     game: GameSettings = field(default_factory=GameSettings)
     jog_speed: float | None = None
     step_mm: float = 1.0
+    shoulder_edges: tuple[int, int] | None = None
+    elbow_edges: tuple[int, int] | None = None
 
     def __post_init__(self):
+        if self.elbow_edges is not None and not valid_elbow_edges(self.elbow_edges):
+            raise ValueError("Неверная калибровка датчика локтя")
+        if self.shoulder_edges is not None and not valid_edges(self.shoulder_edges):
+            raise ValueError("Неверная калибровка датчика плеча")
         if not isinstance(self.map_path, str) or "\0" in self.map_path:
             raise ValueError("Неверный путь к карте руки")
         if self.jog_speed is not None and (not finite_number(self.jog_speed) or not 5 <= self.jog_speed <= 250):
@@ -126,14 +141,16 @@ class WorkbenchSettings:
             }
             arm["slots"] = {name: tuple(xy) for name, xy in arm.get("slots", {}).items()}
             arm["posts"] = {name: tuple(values) for name, values in arm.get("posts", {}).items()}
-            for limits in ("shoulder_limits", "elbow_limits"):
+            for limits in ("shoulder_limits", "elbow_limits", "wait_xyz"):
                 if arm.get(limits) is not None:
                     arm[limits] = tuple(arm[limits])
             game = data.get("game", {})
             game["engine"] = EngineConfig(**game.get("engine", {}))
             return cls(ScaraConfig(**arm), data.get("map_path", ""),
                        CameraSettings(**data.get("camera", {})), GameSettings(**game),
-                       data.get("jog_speed"), data.get("step_mm", 1.0))
+                       data.get("jog_speed"), data.get("step_mm", 1.0),
+                       tuple(data["shoulder_edges"]) if data.get("shoulder_edges") is not None else None,
+                       tuple(data["elbow_edges"]) if data.get("elbow_edges") is not None else None)
 
         config = root / "config"
         local = config / "scara.local.toml"
@@ -179,3 +196,21 @@ def _atomic_save(path, content):
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def top_zero(config):
+    if config.z_positive_up and config.upper_z == 0:
+        return config
+
+    def convert(z):
+        if z is None:
+            return None
+        return round(z - config.upper_z if config.z_positive_up else config.lower_z - z, 3)
+
+    pieces = {key: replace(v, grip_z=convert(v.grip_z), release_z=convert(v.release_z))
+              for key, v in config.piece_heights.items()}
+    wait = config.wait_xyz
+    return replace(config, z_positive_up=True, min_z=round(config.lower_z - config.upper_z, 3),
+                   max_z=0, grip_z=convert(config.grip_z), release_z=convert(config.release_z),
+                   travel_z=convert(config.travel_z), piece_heights=pieces,
+                   wait_xyz=(*wait[:2], convert(wait[2])) if wait else None)

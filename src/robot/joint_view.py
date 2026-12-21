@@ -76,11 +76,9 @@ class PlanView(QWidget):
             return QPointF(self.width() / 2 - (x - (x0 + x1) / 2) * scale,
                            self.height() / 2 + (y - (y0 + y1) / 2) * scale)
 
-        a, b, c = self.calibration.a1, self.calibration.h1, self.calibration.a8
-
         def grid(f, r):
-            return xy(a.x + ((b.x - a.x) * f + (c.x - a.x) * r) / 7,
-                      a.y + ((b.y - a.y) * f + (c.y - a.y) * r) / 7)
+            point = self.calibration.at(f, r)
+            return xy(point.x, point.y)
 
         for square in chess.SQUARES:
             col, row = chess.square_file(square), chess.square_rank(square)
@@ -191,11 +189,10 @@ class JointView(QWidget):
         self.heading.setText(f"Из референса  ·  X {target.x:g}    Y {target.y:g}    Z {target.z:g} мм")
         choices = [solution(config, target, b) for b in (-1, 1)]
         points = [(0, 0), (config.reference.x, 0), *(s.joint for s in choices if s.joint)]
-        a, b, c = calibration.a1, calibration.h1, calibration.a8
-        for u in (-0.5 / 7, 7.5 / 7):
-            for v in (-0.5 / 7, 7.5 / 7):
-                points.append((a.x + (b.x - a.x) * u + (c.x - a.x) * v,
-                               a.y + (b.y - a.y) * u + (c.y - a.y) * v))
+        for u in (-0.5, 7.5):
+            for v in (-0.5, 7.5):
+                corner = calibration.at(u, v)
+                points.append((corner.x, corner.y))
         xs, ys = zip(*points)
         bounds = min(xs), min(ys), max(xs), max(ys)
         for pose, (title, view, details) in zip(choices, self.columns):

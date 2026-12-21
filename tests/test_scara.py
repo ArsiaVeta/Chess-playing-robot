@@ -341,3 +341,20 @@ def test_unconfirmed_firmware_geometry_is_rejected_before_motor_enable(fail):
     with pytest.raises(ValueError, match="Обновите прошивку" if fail == "unsupported" else "не подтвердила"):
         arm.initialize(reference_confirmed=True)
     assert "G92" not in peer.commands and "M17" not in peer.commands
+
+
+def test_teaching_keeps_height_even_through_reference(calibrated_arm_config):
+    config = calibrated_arm_config
+    peer = EmulatedSerial(config)
+    arm = ScaraArm(chess.Board(), config, SerialTransport(peer))
+    arm.initialize(reference_confirmed=True)
+    arm.move_to(config.square(chess.A8, -8))
+    before = len(peer.commands)
+    target = config.square(chess.H8, -3)
+    plan = arm.plan_move_above(target, keep_z=True)
+    assert [item.position for item in plan] == [Point(314, 0, -8), Point(40, 112, -8)]
+    assert len(peer.commands) == before
+    assert arm.move_above(target, keep_z=True) == Point(40, 112, -8)
+    assert peer.branch == 1
+    assert [cmd for cmd in peer.commands[before:] if cmd.startswith("G1")] == [item.wire for item in plan]
+    assert arm.move_above(target).z == config.travel_z

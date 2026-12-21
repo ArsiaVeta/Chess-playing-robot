@@ -60,14 +60,22 @@ static const char* allowedWords(char id, int number) {
     switch (number) {
       case 3:
       case 5: return "T";
+      case 676: return "TXYZ";
+      case 675: return "TXYZE";
       case 665: return "XYZE";
-      case 669: return "XY";
+      case 669:
+      case 670: return "XY";
       case 17:
       case 18:
       case 106:
       case 107:
       case 114:
       case 115:
+      case 674: return "Z";
+      case 673:
+      case 672:
+      case 671:
+      case 119:
       case 400: return "";
     }
   }

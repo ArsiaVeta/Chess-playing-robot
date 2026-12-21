@@ -19,7 +19,7 @@ from src.robot.scara_calibration_app import CalibrationWindow, JOG_STEPS, list_p
 from src.robot.scara_config import BoardCalibration, PieceHeights, Point, ScaraConfig
 from src.robot.scara_emulator import EmulatedSerial
 from src.robot.serial_transport import SerialTransport
-from src.robot.workbench_controls import ArmSettings, HeightSettings
+from src.robot.workbench_controls import ArmSettings
 from src.robot.workbench_settings import WorkbenchSettings
 
 
@@ -182,14 +182,10 @@ def test_edited_link_lengths_reach_arduino_when_reference_is_confirmed(window, m
     monkeypatch.setattr(SerialTransport, "open", lambda config, **kwargs: transport)
     monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.StandardButton.Ok)
 
-    def edit_geometry(dialog):
-        dialog.fields["link1"].setValue(151)
-        dialog.fields["link2"].setValue(164)
-        dialog.accept()
-        return dialog.result()
-
-    monkeypatch.setattr(ArmSettings, "exec", edit_geometry)
-    window.settings.click()
+    window.sections.setCurrentWidget(window.settings_page)
+    window.settings.fields["link1"].setValue(151)
+    window.settings.fields["link2"].setValue(164)
+    window.settings.apply.click()
     window.port.setCurrentText("/dev/cu.test")
     window.connect_button.click()
     wait_for(lambda: window.arm is not None)
@@ -259,12 +255,15 @@ def test_absolute_map_navigation_and_serial_monitor(window, tmp_path, monkeypatc
     assert "G1 X160.000 Y80.000 Z0.000 F50.000 B1" in peer.commands
     assert "G1 X160.000 Y80.000 Z-7.000 F50.000" in peer.commands
     window.table.selectRow(0)
+    window.keep_cell_z.click()
+    assert "Z -5" in window.goto_button.text()
     window.goto_button.click()
     wait_for(lambda: window.pending is None)
     moves = [line for line in peer.commands if line.startswith("G1")]
-    assert moves[-2:] == [
+    assert moves[-3:] == [
         "G1 X160.000 Y80.000 Z0.000 F50.000",
         "G1 X122.500 Y280.000 Z0.000 F50.000",
+        "G1 X122.500 Y280.000 Z-5.000 F50.000",
     ]
     window.serial_input.setText("G1 Z-6 F7")
     window.serial_send.click()
@@ -349,7 +348,7 @@ def test_invalid_transfer_does_not_remove_the_piece_at_the_destination(window):
     assert len(peer.commands) == before
 
 
-def test_negative_z_raises_and_live_heights_take_effect_without_referencing_again(window, tmp_path, monkeypatch):
+def test_positive_z_raises_and_live_heights_take_effect_without_referencing_again(window, tmp_path, monkeypatch):
     window.profile_path = tmp_path / "workbench.local"
     window._show_report(BoardCalibration(Point(270.5, -115, 0), Point(271, 115, 0), Point(39.5, -118, 0)))
     connect_and_confirm(window)
@@ -360,29 +359,24 @@ def test_negative_z_raises_and_live_heights_take_effect_without_referencing_agai
     assert arm.position.z == -25
     before = len(peer.commands)
 
-    def edit_heights(dialog):
-        assert dialog.current_z == -25
-        dialog.heights.direction.setCurrentIndex(dialog.heights.direction.findData(False))
-        for field, value in (("max_z", 15), ("travel_z", -25), ("grip_z", 10), ("release_z", 8)):
-            dialog.heights.fields[field].setValue(value)
-        dialog.heights.pieces.item(0, 0).setText("30")
-        dialog.accept()
-        return dialog.result()
-
-    monkeypatch.setattr(HeightSettings, "exec", edit_heights)
-    assert window.height_settings.isEnabled()
-    window.height_settings.click()
+    window.sections.setCurrentWidget(window.settings_page)
+    height = window.settings.heights
+    assert height.current_z == -25
+    for field, value in (("min_z", -85), ("travel_z", -25), ("grip_z", -60), ("release_z", -58)):
+        height.fields[field].setValue(value)
+    height.pieces.item(0, 0).setText("30")
+    window.settings.apply.click()
     assert window.arm is arm and peer.reference_known and peer.enabled
     assert len(peer.commands) == before
-    assert window.z_direction.text() == "Z− вверх · Z+ вниз"
-    assert arm.config.lower_z == -83 and arm.config.upper_z == 15
+    assert window.z_direction.text() == "Z+ вверх · Z− вниз"
+    assert arm.config.lower_z == -85 and arm.config.upper_z == 0
     assert WorkbenchSettings.load(tmp_path, window.profile_path).arm == window.config
     window.trial_run.click()
     wait_for(lambda: window.pending is None)
     assert arm.position == arm.config.reference
-    grip = peer.commands.index("G1 X237.786 Y16.000 Z10.000 F50.000", before)
+    grip = peer.commands.index("G1 X237.786 Y16.000 Z-60.000 F50.000", before)
     lift = peer.commands.index("G1 X237.786 Y16.000 Z-25.000 F50.000", grip)
-    drop = peer.commands.index("G1 X171.786 Y15.143 Z8.000 F50.000", lift)
+    drop = peer.commands.index("G1 X171.786 Y15.143 Z-58.000 F50.000", lift)
     assert grip < lift < drop
     assert "M18" not in peer.commands[before:] and "G92" not in peer.commands[before:]
 
@@ -393,7 +387,7 @@ def test_joint_and_post_settings_survive_reopening_the_profile(window, tmp_path)
     lower.setText("-52,5")
     upper.setText("50")
     settings._add_post(("Ось", 0, 0, 22), "second")
-    settings.accept()
+    settings.config = settings.values()
     assert settings.config.shoulder_limits == (-52.5, 50)
     assert settings.config.posts == {"Ось": (0, 0, 22, "second")}
     path = tmp_path / "workbench.local"
@@ -677,7 +671,7 @@ def test_last_measurement_can_be_undone_without_erasing_file(window, tmp_path):
     window._read_map(path)
     connect_and_confirm(window)
     window.mark_buttons["a8"].click()
-    assert not window.map_path and window.report is None
+    assert not window.map_path and window.report["anchors"]["a8"]["x"] == 314
     window.undo_mark.click()
     assert window.map_path == str(path)
     assert window.report["cells"]["h8"]["x"] == 40
@@ -806,3 +800,443 @@ def test_restore_profile_without_restarting_and_block_while_connected(window, tm
     with pytest.raises(ValueError, match="отключите"):
         window.restore_profile(WorkbenchSettings())
     assert window.arm.ready
+
+
+def test_teach_any_cells_before_map_edit_and_reopen(window, tmp_path, monkeypatch):
+    window.profile_path = tmp_path / "workbench.local"
+    connect_and_confirm(window)
+    view = window.board_map
+    peer = window.arm.transport.connection
+    before = len(peer.commands)
+
+    def select(name):
+        pos = view.rect_for(chess.parse_square(name)).center().toPoint()
+        QTest.mouseClick(view, Qt.MouseButton.LeftButton, pos=pos)
+
+    samples = {"b2": Point(60, 30, 0), "g2": Point(110, 30, 0),
+               "b7": Point(60, 80, 0), "g7": Point(112, 80, 0)}
+    for index, (name, point) in enumerate(samples.items()):
+        select(name)
+        window.arm.position = point
+        window.mark_selected.click()
+        assert window.check_button.isEnabled() == (index >= 2)
+    assert window.anchors == samples
+    assert window.report["cells"]["g7"]["x"] == 111.5
+    assert window._selected_cell() == "g7"
+    window.local_xy.click()
+    assert window.report["cells"]["g7"]["x"] == 112
+    select("g7")
+    assert window.table.item(chess.G7, 4).text() == "0.50"
+    window.remove_selected.click()
+    assert "g7" not in window.anchors and window.calibration is not None
+    assert window.report["cells"]["g7"]["x"] == 110
+    window.undo_mark.click()
+    assert window.calibration.local_xy and window.anchors == samples
+    select("b2")
+    window.mark_selected.click()
+    assert len(window.anchors) == 4 and window.anchors["b2"] == samples["g7"]
+    assert window.report is None and window.calibration is None
+    assert not window.save_button.isEnabled() and not window.goto_button.isEnabled()
+    window.undo_mark.click()
+    path = tmp_path / "many.json"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args, **kwargs: (str(path), "JSON"))
+    window.save_button.click()
+    window.new_map.click()
+    window._read_map(path)
+    assert window.local_xy.isChecked() and window.anchors == samples
+    assert window.report["cells"]["g7"]["x"] == 112
+    assert len(peer.commands) == before
+
+
+def test_auto_fit_stays_on_board_and_goto_keeps_confirmed_z(window):
+    connect_and_confirm(window)
+    peer = window.arm.transport.connection
+    for name, point in (("a1", Point(270.5, -115, 3)), ("h1", Point(271, 115, 3)),
+                        ("a8", Point(39.5, -118, 3))):
+        window.arm.position = point
+        window.mark_buttons[name].click()
+    assert window.tabs.currentWidget() is window.map_page
+    assert window.report["checks"]["issues"]
+    assert window._selected_cell() == "a8"
+    window.arm.position = window.arm.config.reference
+    window.arm.jog(replace(window.arm.position, z=-7))
+    window._pick_cell(chess.H8)
+    assert window.keep_cell_z.isChecked()
+    assert "Z -7" in window.goto_button.text()
+    before = len(peer.commands)
+    window.goto_button.click()
+    wait_for(lambda: window.pending is None)
+    assert window.arm.position == peer.position == Point(40, 112, -7)
+    assert [cmd for cmd in peer.commands[before:] if cmd.startswith("G1")] == [
+        "G1 X40.000 Y112.000 Z-7.000 F50.000 B1"]
+    assert not window.goto_button.isEnabled()
+    window.mark_selected.click()
+    assert window.report["anchors"]["h8"]["z"] == -7
+    assert window._selected_cell() == "h8"
+    window.remove_selected.click()
+    window._pick_cell(chess.A8)
+    window.remove_selected.click()
+    assert window.report is None and not window.goto_button.isEnabled()
+
+
+@pytest.mark.parametrize("mouse", [False, True])
+def test_manual_game_and_wait_position_without_camera(window, tmp_path, mouse):
+    connect_and_confirm(window)
+    window.profile_path = tmp_path / "workbench.local"
+    window._show_report(BoardCalibration(Point(270.5, -115, 0), Point(271, 115, 0), Point(39.5, -118, 0)))
+    window.arm.jog(Point(250, -90, -5))
+    window.record_wait.click()
+    saved = WorkbenchSettings.load(tmp_path, window.profile_path).arm
+    assert saved.wait_xyz == (250, -90, -5)
+    assert saved.wait_branch == window.arm.branch
+    window.park.click()
+    wait_for(lambda: window.pending is None)
+    assert window.arm.position == saved.reference
+    window.goto_wait.click()
+    wait_for(lambda: window.pending is None)
+    assert window.arm.position == Point(*saved.wait_xyz)
+
+    panel = window.game_panel
+    window.sections.setCurrentWidget(panel)
+    panel.mode.setCurrentIndex(panel.mode.findData("manual_robot"))
+    panel.auto.setChecked(True)
+    panel.start.click()
+    wait_for(lambda: window.pending is None)
+    assert window.game.source is None
+    assert panel.move.isEnabled() and not panel.live_auto.isVisible()
+    assert not window.record_wait.isEnabled()
+    window._automatic_turn()
+    assert window.pending is None
+    panel.move.setText("e5")
+    panel.turn.click()
+    wait_for(lambda: window.pending is None)
+    assert not window.game.game.history and panel.move.isEnabled()
+    if mouse:
+        def pick(square):
+            point = panel.board.rect_for(square).center().toPoint()
+            QTest.mouseClick(panel.board, Qt.MouseButton.LeftButton, pos=point)
+
+        panel.flip.click()
+        pick(chess.E2)
+        assert panel.board.legal == {chess.E3, chess.E4}
+        pick(chess.E5)
+        assert window.pending is None and not window.game.game.history
+        pick(chess.E4)
+    else:
+        panel.move.setText("e4")
+        panel.turn.click()
+    wait_for(lambda: window.pending is None)
+    assert window.game.game.board.peek().uci() == "e2e4"
+    if mouse:
+        pick(chess.E7)
+        pick(chess.E5)
+        assert window.pending is None
+    assert window.game.controller.proposal, panel.log.toPlainText()
+    assert not panel.move.isEnabled()
+    panel.turn.click()
+    wait_for(lambda: window.pending is None)
+    assert len(window.game.game.history) == 2, panel.log.toPlainText()
+    assert panel.move.isEnabled()
+    assert window.arm.position == Point(*saved.wait_xyz)
+    assert window.arm.branch == saved.wait_branch
+    panel.finish.click()
+    wait_for(lambda: window.pending is None)
+    window.reset_wait.click()
+    assert window.arm.config.wait_xyz is None
+    assert WorkbenchSettings.load(tmp_path, window.profile_path).arm.wait_xyz is None
+
+
+def test_optical_inputs_before_reference(window):
+    assert not window.sensor_read.isEnabled()
+    window.connect_button.click()
+    wait_for(lambda: window.arm is not None)
+    peer = window.arm.transport.connection
+    peer.endstop_levels = (1, 0, 1)
+    window.sensor_zero.click()
+    wait_for(lambda: window.pending is None)
+    assert window.sensor_empty == {"X": 1, "Y": 0, "Z": 1}
+    peer.endstop_levels = (1, 1, 1)
+    window.sensor_read.click()
+    wait_for(lambda: window.pending is None)
+    assert "изменился" in window.sensor_badges["Y"].text()
+    assert "изменился" not in window.sensor_badges["X"].text()
+    peer.endstop_levels = (1, 0, 1)
+    window.serial_input.setText("M119")
+    window.serial_send.click()
+    wait_for(lambda: window.pending is None)
+    assert "изменился" not in window.sensor_badges["Y"].text()
+    assert not peer.enabled and not peer.reference_known
+    assert peer.commands[-6:] == ["M119", "M400"] * 3
+
+
+def test_shoulder_buttons_require_capability_and_confirmation(window, monkeypatch, tmp_path):
+    window.connect_button.click()
+    wait_for(lambda: window.arm is not None)
+    assert not window.teach_shoulder.isEnabled()
+    window.arm.transport.supports_shoulder_home = True
+    window._refresh()
+    assert window.teach_shoulder.isEnabled() and not window.home_shoulder.isEnabled()
+    calls = []
+    monkeypatch.setattr(window.arm, "initialize", lambda **kw: calls.append(kw) or (330, 390))
+    window.teach_shoulder.click()
+    assert not calls
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **kw: QMessageBox.StandardButton.Yes)
+    window.profile_path = tmp_path / "home.json"
+    window.teach_shoulder.click()
+    wait_for(lambda: window.pending is None)
+    assert WorkbenchSettings.load(tmp_path, window.profile_path).shoulder_edges == (330, 390)
+    window.home_shoulder.click()
+    wait_for(lambda: window.pending is None)
+    assert calls == [dict(reference_confirmed=True, shoulder_scan=True, edges=e, center=False) for e in (None, (330, 390))]
+
+
+@pytest.mark.parametrize("old", [None, (340, 380)])
+def test_flag_center_is_independent_of_training(window, monkeypatch, old):
+    window.connect_button.click()
+    wait_for(lambda: window.arm is not None)
+    window.shoulder_edges = old
+    window.arm.transport.supports_shoulder_home = True
+    window._refresh()
+    assert not window.center_shoulder.isEnabled()
+    window.arm.transport.supports_shoulder_center = True
+    window._refresh()
+    calls = []
+    monkeypatch.setattr(window.arm, "initialize", lambda **kw: calls.append(kw) or (330, 390))
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **kw: QMessageBox.StandardButton.Yes)
+    window.center_shoulder.click()
+    wait_for(lambda: window.pending is None)
+    assert calls == [dict(reference_confirmed=True, shoulder_scan=True, edges=None, center=True)]
+    assert window.shoulder_edges == old
+    assert "+0.750°" in window.status.text()
+
+
+def test_top_zero_migration_preserves_offsets():
+    from src.robot.workbench_settings import top_zero
+
+    old = ScaraConfig(z_positive_up=False, min_z=-69, max_z=0, travel_z=-66,
+                      grip_z=-15, release_z=-17, wait_xyz=(314, 0, -69),
+                      piece_heights={"k": PieceHeights(63, -50, -50)})
+    new = top_zero(old)
+    assert new.z_positive_up and (new.lower_z, new.upper_z) == (-69, 0)
+    assert (new.travel_z, new.grip_z, new.release_z) == (-3, -54, -52)
+    assert new.wait_xyz == (314, 0, 0)
+    assert new.piece_heights["k"] == PieceHeights(63, -19, -19)
+    assert top_zero(new) == new
+
+
+def test_sensor_series_counts_transient_without_moving(window, monkeypatch):
+    window.connect_button.click()
+    wait_for(lambda: window.arm is not None)
+    peer = window.arm.transport.connection
+    execute = peer._execute
+    before = len(peer.commands)
+
+    def transient(command):
+        if command == "M119":
+            peer.endstop_levels = (int(len(peer.commands) - before == 15), 0, 0)
+        return execute(command)
+
+    monkeypatch.setattr(peer, "_execute", transient)
+    window.sensor_series.click()
+    wait_for(lambda: window.pending is None)
+    assert peer.commands[before:] == ["M119", "M400"] * 50
+    assert "X− 2" in window.sensor_hint.text()
+    assert "Y− 0" in window.sensor_hint.text()
+    assert window.sensor_levels == dict(X=0, Y=0, Z=0)
+
+
+def test_home_popup_training_and_repeat_setting(window, monkeypatch, tmp_path):
+    window.profile_path = tmp_path / "home.json"
+    window.connect_button.click()
+    wait_for(lambda: window.arm is not None)
+    arm = window.arm
+    arm.transport.supports_rehome = arm.transport.full_home = arm.transport.pair_home = True
+    window._refresh()
+    assert window.home_all.isVisible() and window.home_more.isVisible()
+    assert not window.reference_button.isVisible() and not window.rehome.isVisible()
+    window.home_more.click()
+    assert window.teach_pair.isVisible() and window.reference_button.isVisible()
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    calls = []
+    monkeypatch.setattr(arm, "initialize", lambda **kw: calls.append(kw) or ((330, 390), (710, 750)))
+    window.teach_pair.click()
+    wait_for(lambda: window.pending is None)
+    assert calls[0]["teach_pair"] and not window.home_dialog.isVisible()
+    assert not window.settings.heights.rehome.isChecked()
+    window.settings.heights.rehome.setChecked(True)
+    window.settings.apply.click()
+    profile = WorkbenchSettings.load(tmp_path, window.profile_path)
+    assert profile.elbow_edges == (710, 750) and profile.shoulder_edges == (330, 390)
+    assert profile.arm.rehome_after_move and arm.config.rehome_after_move
+    arm.ready = True
+    window._refresh()
+    assert window.rehome.isVisible() and not window.home_all.isVisible()
+    assert "без поиска" in window.rehome.text()
+    window.tabs.setCurrentWidget(window.xyz_page)
+    assert window.xyz_rehome.isVisible() and not window.xyz_rehome.isEnabled()
+    arm.reference_axes = "ZXY"
+    window._refresh()
+    assert "Z → X → Y" in window.rehome.text()
+    assert "X → Y" in window.wait_label.text() and "Z" not in window.wait_label.text()
+    arm.reference_axes = "XY"
+    window._refresh()
+    assert not window.xyz_rehome.isEnabled()
+    arm.transport.repeat_joints = True
+    window._refresh()
+    assert "X → Y" in window.rehome.text() and "Z" not in window.rehome.text()
+    monkeypatch.setattr(arm, "rehome", lambda **kw: calls.append(kw))
+    window.rehome.click()
+    wait_for(lambda: window.pending is None)
+    assert calls[-1] == {"speed": window.speed.value()}
+    assert window.xyz_rehome.isEnabled() and "X → Y" in window.xyz_reference_hint.text()
+    before = len(calls)
+    window.xyz_rehome.click()
+    wait_for(lambda: window.pending is None)
+    assert calls[before:] == [{"speed": window.speed.value()}]
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Cancel)
+    window.xyz_rehome.click()
+    assert len(calls) == before + 1
+
+
+def test_motor_buttons_before_training_and_on_board(window, monkeypatch):
+    window.connect_button.click()
+    wait_for(lambda: window.arm is not None)
+    arm = window.arm
+    assert not window.training_motors.isEnabled()
+    arm.transport.motor_trim = True
+    window._refresh()
+    window.home_more.click()
+    panel = window.training_motors
+    assert panel.isVisible() and panel.amount.value() == 1
+    calls = []
+
+    def step(axis, count):
+        calls.append((axis, count))
+        arm.motor_steps[axis] += count
+        arm.trim_origin = (arm.position, 0, -1)
+        return dict(X=1, Y=1, Z=0)
+
+    monkeypatch.setattr(arm, "trim_motor", step)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Cancel)
+    panel.buttons["X", -1].click()
+    assert not calls
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    panel.buttons["X", -1].click()
+    wait_for(lambda: window.pending is None)
+    assert panel.counts["X"].text() == "-1" and "X− 1" in panel.hint.text()
+    assert window.home_dialog.isVisible() and window.teach_pair.isEnabled() == arm.transport.supports_rehome
+    window.home_dialog.reject()
+    arm._reset_trim()
+    arm.ready = True
+    window._refresh()
+    window.jog_modes.setCurrentWidget(window.board_motors)
+    panel = window.board_motors
+    assert panel.isVisible()
+    panel.amount.setValue(4)
+    panel.buttons["Y", 1].click()
+    wait_for(lambda: window.pending is None)
+    assert calls == [("X", -1), ("Y", 4)]
+    assert panel.counts["Y"].text() == "+4"
+
+
+def test_xyz_corrections_piece_record_and_undo(window, tmp_path):
+    connect_and_confirm(window)
+    window.mark_buttons["a1"].click()
+    window.new_map.click()
+    assert window.local_z.isChecked() and window.local_xy.isChecked()
+    for name, point in (("h1", Point(120, 20, -20)), ("a1", Point(50, 20, -17)),
+                        ("a8", Point(50, 90, -21))):
+        window.arm.position = point
+        window.mark_buttons[name].click()
+    assert window.table.item(chess.A1, 5).text() == "+3.000"
+    assert window.calibration.z_reference == "h1"
+    window.arm.position = Point(50, 20, -51)
+    window.record_pick.click()
+    symbol = window.piece_type.currentData()
+    assert window.config.piece_heights[symbol].grip_z == -54
+    window.local_z.click()
+    assert not window.calibration.local_z and window.calibration.local_xy
+    window.undo_mark.click()
+    assert window.local_z.isChecked() and window.calibration.z_reference == "h1"
+    path = tmp_path / "xyz.json"
+    path.write_text(json.dumps(window.report, sort_keys=True))
+    window._read_map(path)
+    assert window.local_z.isChecked()
+    window.arm.position = Point(50, 20, -18)
+    window.mark_buttons["a1"].click()
+    assert window.calibration.z_offset(chess.A1) == 2
+
+
+def test_goto_map_z_includes_local_correction_once_and_checks_limits(window):
+    connect_and_confirm(window)
+    arm = window.arm
+    peer = arm.transport.connection
+    anchors = {"a1": Point(270, -115, -12), "h1": Point(270, 115, -12),
+               "a8": Point(40, -115, -12), "h8": Point(40, 115, -9.125)}
+    window._show_report(BoardCalibration.fit(anchors, local_xy=True, local_z=True))
+    window._pick_cell(chess.H8)
+    arm.jog(Point(314, 0, -7))
+    window._refresh()
+    window.goto_button.click()
+    wait_for(lambda: window.pending is None)
+    assert peer.position == Point(40, 115, -7)
+    before = len(peer.commands)
+    window.keep_cell_z.click()
+    assert window.goto_button.isEnabled() and "Z -9.125" in window.goto_button.text()
+    window.goto_button.click()
+    wait_for(lambda: window.pending is None)
+    assert peer.position == arm.position == anchors["h8"]
+    assert sum(cmd.startswith("G1") for cmd in peer.commands[before:]) == 1
+    assert not window.goto_button.isEnabled()
+    window._pick_cell(chess.D1)
+    target = Point(**window.report["cells"]["d1"])
+    window.goto_button.click()
+    wait_for(lambda: window.pending is None)
+    assert peer.position == target
+    before = len(peer.commands)
+    anchors["h8"] = Point(40, 115, 2)
+    window._show_report(BoardCalibration.fit(anchors, local_xy=True, local_z=True))
+    window._pick_cell(chess.H8)
+    assert not window.goto_button.isEnabled()
+    assert len(peer.commands) == before
+
+
+def test_direct_map_xyz_uses_one_segment_and_excludes_keep_z(window):
+    connect_and_confirm(window)
+    arm = window.arm
+    peer = arm.transport.connection
+    anchors = {"a1": Point(270, -115, -12), "h1": Point(270, 115, -12),
+               "a8": Point(40, -115, -12), "h8": Point(40, 115, -9.125)}
+    window._show_report(BoardCalibration.fit(anchors, local_xy=True, local_z=True))
+    arm.jog(Point(160, 80, -7))
+    window._pick_cell(chess.H8)
+    before = len(peer.commands)
+    window.direct_xyz.click()
+    assert not window.keep_cell_z.isChecked()
+    assert "Z -9.125" in window.goto_button.text()
+    assert len(peer.commands) == before
+    window.goto_button.click()
+    wait_for(lambda: window.pending is None)
+    moves = [c for c in peer.commands[before:] if c.startswith("G1")]
+    assert len(moves) == 1 and moves[0].startswith("G1 X40.000 Y115.000 Z-9.125 ")
+    assert peer.position == anchors["h8"]
+    assert not window.goto_button.isEnabled()
+    window.keep_cell_z.click()
+    assert not window.direct_xyz.isChecked()
+    window.direct_xyz.click()
+    window.direct_xyz.click()
+    assert not window.keep_cell_z.isChecked() and not window.direct_xyz.isChecked()
+
+
+def test_direct_map_xyz_blocks_inner_hole_without_detour(window):
+    connect_and_confirm(window)
+    peer = window.arm.transport.connection
+    window._show_report(BoardCalibration(Point(-160, 0, -8), Point(-90, 0, -8), Point(-160, 70, -8)))
+    window.arm.jog(Point(160, 0, -7))
+    before = len(peer.commands)
+    window._pick_cell(chess.A1)
+    window.direct_xyz.click()
+    assert "Путь недоступен" in window.cell_detail.text()
+    assert not window.goto_button.isEnabled()
+    window.goto_button.click()
+    assert len(peer.commands) == before

@@ -186,3 +186,46 @@ def test_camera_game_verifies_human_and_robot_moves_from_fresh_board_frames(mode
     finally:
         game.close()
         arm.close()
+
+
+def test_typed_game_automatic_white_then_manual_capture(monkeypatch):
+    config = ScaraConfig(wait_xyz=(250, 45, -5), wait_branch=-1)
+    peer = EmulatedSerial(config)
+    arm = ScaraArm(chess.Board(), config, SerialTransport(peer))
+    arm.initialize(reference_confirmed=True)
+    session = WorkbenchGame(GameSettings(mode="manual_robot", robot_color=chess.WHITE), CameraSettings(), arm)
+    moves = iter(["e2e4", "e4d5"])
+    monkeypatch.setattr(session.engine, "choose_move", lambda board: board.parse_uci(next(moves)))
+    try:
+        assert session.advance() is GameState.WAIT_HUMAN, session.controller.error
+        assert arm.branch == -1
+        assert (arm.position.x, arm.position.y, arm.position.z) == config.wait_xyz
+        before = list(peer.commands)
+        assert session.advance("d7d5") is GameState.AWAIT_MANUAL
+        assert session.advance() is GameState.AWAIT_MANUAL
+        assert session.advance(approve_robot=True) is GameState.WAIT_HUMAN
+        assert peer.commands == before
+        assert session.game.board.peek().uci() == "e4d5"
+    finally:
+        session.close()
+
+
+def test_typed_capture_parks_once_after_both_transfers(monkeypatch):
+    board = chess.Board()
+    board.push_uci("e2e4")
+    board.push_uci("d7d5")
+    config = ScaraConfig(slots={"taken": (120, 110)}, wait_xyz=(250, 45, -5), wait_branch=1)
+    peer = EmulatedSerial(config)
+    arm = ScaraArm(board, config, SerialTransport(peer))
+    arm.initialize(reference_confirmed=True)
+    settings = GameSettings(mode="manual_robot", robot_color=chess.WHITE, fen=board.fen())
+    session = WorkbenchGame(settings, CameraSettings(), arm)
+    monkeypatch.setattr(session.engine, "choose_move", lambda position: position.parse_san("exd5"))
+    try:
+        assert session.advance() is GameState.WAIT_HUMAN, (session.instructions, session.controller.error)
+        assert not session.controller.free_slots
+        assert len(arm.log) == 2
+        assert sum("X250.000 Y45.000 Z-5.000" in command for command in peer.commands) == 1
+        assert arm.position.z == -5
+    finally:
+        session.close()

@@ -14,9 +14,16 @@ public:
   static const unsigned int maxChecks = 6;
   unsigned int pathChecks(float x0, float y0, float x1, float y1, float (&parts)[maxChecks]) const;
   bool set(float x, float y, float z);
+  bool setMotorPose(float shoulderAngle, float elbowAngle, float height, float &x, float &y);
   void reset();
   bool setLimits(float minShoulder, float maxShoulder, float minElbow, float maxElbow);
   bool hasLimits() const { return shoulderLimited || elbowLimited; }
+  bool allowsElbowScan(float span) const {
+    return !elbowLimited || (elbowMin <= -span && elbowMax >= span);
+  }
+  bool allowsShoulderScan(float span) const {
+    return !shoulderLimited || (shoulderMin <= -span && shoulderMax >= span);
+  }
   int getBranch() const { return branch; }
   void setBranch(int value) { branch = value; }
   float getShoulderRad() const;

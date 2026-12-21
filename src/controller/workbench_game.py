@@ -88,12 +88,12 @@ class WorkbenchGame:
         if settings.mode == "screen":
             return
 
-        physical = settings.mode == "robot"
+        physical = settings.uses_arm
         if physical and (arm is None or not arm.ready or arm.faulted):
             raise ValueError("Для игры рукой подключите Arduino и подтвердите исходную позу")
-        if not camera.corners or not camera.empty_photo:
+        if settings.uses_camera and (not camera.corners or not camera.empty_photo):
             raise ValueError("Сохраните углы и кадр пустой доски на вкладке «Камера»")
-        if camera.calibrated_index is not None and camera.calibrated_index != camera.index:
+        if settings.uses_camera and camera.calibrated_index not in (None, camera.index):
             raise ValueError("Выбран другой источник камеры. Откройте или сохраните калибровку для него.")
 
         if physical:
@@ -109,16 +109,17 @@ class WorkbenchGame:
             )}
             arm = MockArm(self.game.board, reserve=reserve)
 
-        self.source = LiveCameraFrames(camera.index)
         try:
-            options = camera.options.copy()
-            if options.pop("fit_start", False):
-                options["calibrate_occupancy_from"] = frozenset(
-                    chess.square_name(square) for square in self.game.board.piece_map()
+            if settings.uses_camera:
+                self.source = LiveCameraFrames(camera.index)
+                options = camera.options.copy()
+                if options.pop("fit_start", False):
+                    options["calibrate_occupancy_from"] = frozenset(
+                        chess.square_name(square) for square in self.game.board.piece_map()
+                    )
+                self.vision = BoardVision.from_files(
+                    self.source, Path(camera.corners), Path(camera.empty_photo), **options,
                 )
-            self.vision = BoardVision.from_files(
-                self.source, Path(camera.corners), Path(camera.empty_photo), **options,
-            )
             self.controller = GameController(
                 self.game, self.vision, self.engine, arm, robot_color=settings.robot_color,
                 capture_slots=slots, reserve=reserve, min_confidence=camera.min_confidence,
@@ -126,14 +127,16 @@ class WorkbenchGame:
                 wait_for_robot_position=True, auto_verify_robot=physical,
                 require_approval=physical and confirm_moves,
                 preflight=(lambda plan: self._check_plan(arm, plan)) if physical else None,
-                allow_manual_reply=physical,
+                allow_manual_reply=physical, manual_input=not settings.uses_camera,
                 before_robot_move=lambda plan: self._prepare(arm, plan, physical),
                 human_move_detector=lambda board, before, after: self._detect(
                     board, before, after, camera.min_confidence,
                 ),
             )
         except BaseException:
-            self.source.close()
+            if self.source is not None:
+                self.source.close()
+            self.engine.close()
             raise
 
     def _check_plan(self, arm, plan):
@@ -173,8 +176,16 @@ class WorkbenchGame:
     def advance(self, move=None, *, approve_robot=False):
         if self.cancelled.is_set():
             raise RuntimeError("Партия остановлена")
+        if not self.settings.uses_camera and move is not None:
+            if self.game.turn == self.settings.robot_color:
+                raise ValueError("Сейчас очередь соперника")
+            try:
+                parsed = self.game.board.parse_san(move)
+                self.game.push(parsed)
+            except ValueError as exc:
+                raise ValueError("Недопустимый ход. Введите ход в формате e2e4 или e4, Nf3, O-O.") from exc
         if self.controller is not None:
-            self.explicit_move = chess.Move.from_uci(move) if move else None
+            self.explicit_move = chess.Move.from_uci(move) if self.settings.uses_camera and move else None
             try:
                 state = self.controller.step(approve_robot=approve_robot)
                 if state == GameState.AWAIT_MANUAL:
@@ -182,12 +193,15 @@ class WorkbenchGame:
                     self.instructions = [
                         "Движение заблокировано. " + self.controller.manual_reason,
                         f"Переставьте фигуры вручную по ходу {self.game.board.san(move)} ({move.uci()}).",
-                        "Оставьте слоты и резерв руки без изменений. Уберите руки и проверьте ответ по камере.",
+                        "Оставьте слоты и резерв руки без изменений.",
+                        "Уберите руки и проверьте ответ по камере." if self.settings.uses_camera else
+                        "После перестановки подтвердите ручной ответ.",
                     ]
                 elif state == GameState.AWAIT_APPROVAL:
                     plan = self.controller.proposal
                     self.instructions = [f"Предложен ответ {self.game.board.san(plan.move)} ({plan.move.uci()}).",
-                                         "Уберите руки и подтвердите движение по USB. Камера сверит расстановку ещё раз."]
+                                         "Уберите руки и подтвердите движение по USB." +
+                                         (" Камера сверит расстановку ещё раз." if self.settings.uses_camera else "")]
                     for action in plan.actions:
                         if isinstance(action, RemovePiece):
                             self.instructions.append(f"Снятие в слот «{action.slot}». Проверьте, что он свободен.")
@@ -198,14 +212,6 @@ class WorkbenchGame:
                 return state
             finally:
                 self.explicit_move = None
-        if move is not None:
-            if self.game.turn == self.settings.robot_color:
-                raise ValueError("Сейчас очередь соперника")
-            try:
-                parsed = self.game.board.parse_san(move)
-                self.game.push(parsed)
-            except ValueError as exc:
-                raise ValueError("Недопустимый ход. Введите ход в формате e2e4 или e4, Nf3, O-O.") from exc
         if self.game.outcome is None and self.game.turn == self.settings.robot_color:
             reply = self.engine.choose_move(self.game.board.copy())
             if not self.cancelled.is_set():

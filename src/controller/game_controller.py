@@ -49,7 +49,7 @@ class GameController:
     def __init__(
         self,
         game: ChessGame,
-        vision: Vision,
+        vision: Vision | None,
         engine: MoveEngine,
         arm: Arm,
         *,
@@ -67,13 +67,17 @@ class GameController:
         require_approval: bool = False,
         preflight: Callable[[MovePlan], None] | None = None,
         allow_manual_reply: bool = False,
+        manual_input: bool = False,
     ):
         if not 0 <= min_confidence <= 1:
             raise ValueError("min_confidence must be between 0 and 1")
         if not math.isfinite(observation_timeout) or observation_timeout <= 0:
             raise ValueError("observation_timeout must be positive and finite")
         self.game = game
+        if manual_input != (vision is None):
+            raise ValueError("Проверьте режим ввода ходов и источник камеры")
         self.vision = vision
+        self.manual_input = manual_input
         self.engine = engine
         self.arm = arm
         self.robot_color = robot_color
@@ -134,10 +138,17 @@ class GameController:
 
     def _step(self, *, execute_robot: bool, approve_robot: bool) -> None:
         if self._pending_move is not None:
-            self._verify_robot()
+            if self.manual_input:
+                if self.state is GameState.AWAIT_MANUAL and approve_robot:
+                    self._commit_pending()
+            else:
+                self._verify_robot()
             return
         if self.proposal is not None:
             if execute_robot and approve_robot:
+                if self.manual_input:
+                    self._execute_robot(self.proposal)
+                    return
                 # The operator may have moved a piece while reading the proposal.
                 # Check a fresh frame, retaining the original reference for verification.
                 observation = self._read_observation()
@@ -151,7 +162,7 @@ class GameController:
                     return
                 self._execute_robot(self.proposal)
             return
-        if self._baseline is None:
+        if not self.manual_input and self._baseline is None:
             observation = self._read_observation(initial=True)
             if observation is None or not self._reliable(observation):
                 return
@@ -160,7 +171,7 @@ class GameController:
             ):
                 return
             self._confirm_observation(observation)
-        elif self.game.turn != self.robot_color:
+        elif not self.manual_input and self.game.turn != self.robot_color:
             self.state = GameState.VERIFY_HUMAN
             observation = self._read_observation()
             if observation is None:
@@ -221,8 +232,8 @@ class GameController:
         self.state = GameState.EXECUTE_ROBOT
         if self.before_robot_move is not None:
             self.before_robot_move(plan)
-        for action in plan.actions:
-            result = self.arm.execute(action)
+        for index, action in enumerate(plan.actions, start=1):
+            result = self.arm.execute_step(action, final=index == len(plan.actions))
             if not result.success:
                 raise RuntimeError(f"{result.status.value}: {result.message}")
             if isinstance(action, RemovePiece):
@@ -233,7 +244,9 @@ class GameController:
         self.state = GameState.VERIFY_ROBOT
         if self.after_robot_move is not None:
             self.after_robot_move(plan)
-        if self.auto_verify_robot:
+        if self.manual_input:
+            self._commit_pending()
+        elif self.auto_verify_robot:
             self._verify_robot()
 
     def _verify_robot(self) -> None:
@@ -259,7 +272,11 @@ class GameController:
                 raise ValueError(self.feedback)
             return
         self._confirm_observation(observation)
-        self.game.push(move)
+        self._commit_pending()
+
+    def _commit_pending(self) -> None:
+        assert self._pending_move is not None
+        self.game.push(self._pending_move)
         self._pending_move = None
         self.manual_reason = ""
         self.state = GameState.FINISHED if self.game.outcome else GameState.WAIT_HUMAN

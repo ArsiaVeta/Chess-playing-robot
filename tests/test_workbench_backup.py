@@ -1,3 +1,4 @@
+from pathlib import Path
 from dataclasses import replace
 import json
 from zipfile import ZipFile
@@ -70,3 +71,18 @@ def test_malformed_backup_cannot_replace_files(tmp_path, filename, payload):
         with imported_backup(archive, tmp_path / "data", current):
             pytest.fail("invalid archive accepted")
     assert not list((tmp_path / "data").iterdir()) and not (tmp_path / "outside").exists()
+
+
+@pytest.mark.parametrize("xyz", [False, True])
+def test_backup_keeps_measured_squares_and_local_corrections(tmp_path, xyz):
+    from src.robot.scara_config import Point
+
+    fitted = BoardCalibration.fit({"b2": Point(50, 30, 0), "b7": Point(50, 80, 0),
+                                   "g2": Point(100, 30, 0), "g7": Point(102, 80, 0)}, local_xy=True, local_z=xyz)
+    path = tmp_path / "arm.json"
+    path.write_text(json.dumps(fitted.map_data() | {"source": "usb"}))
+    archive = tmp_path / "backup.zip"
+    export_backup(WorkbenchSettings(map_path=str(path)), archive)
+    with ZipFile(archive) as bundle:
+        restored = Path(bundle.extract("arm.json", tmp_path / "restored"))
+    assert BoardCalibration.from_file(restored) == fitted

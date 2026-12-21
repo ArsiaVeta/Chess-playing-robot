@@ -11,11 +11,10 @@ travel_z = 0.0
 grip_z = -83.0
 release_z = -80.0
 speed = 50.0
-# Set false when decreasing the controller's Z physically raises the arm.
-# Then travel_z < release_z <= grip_z. Optional Z bounds are numeric and include zero.
-# z_positive_up = false
-# min_z = -83.0
-# max_z = 0.0
+# Measure usable travel below the upper sensor before moving.
+z_positive_up = true
+min_z = -83.0
+max_z = 0.0
 # Optional measured joint ranges in degrees. Both ranges must include zero.
 # shoulder_limits = [-60.0, 60.0]
 # elbow_limits = [-145.0, 145.0]

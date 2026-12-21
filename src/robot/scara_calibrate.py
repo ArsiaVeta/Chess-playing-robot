@@ -1,4 +1,4 @@
-"""Интерактивная калибровка доски относительно SCARA по трём клеткам."""
+"""Интерактивная калибровка доски относительно SCARA по центрам клеток."""
 
 import argparse
 from contextlib import ExitStack
@@ -21,7 +21,7 @@ from src.robot.serial_transport import SerialTransport
 
 HELP = """x+, x-, y+, y-, z+, z- [мм]  Перемещение по одной оси, шаг по умолчанию 1 мм
 step ММ                     Изменить шаг
-mark a1 | h1 | a8           Записать XYZ выбранной клетки
+mark <a1…h8>                Записать XYZ выбранной клетки
 marks                       Показать записанные точки
 map                         Показать XYZ всех 64 клеток
 check                       Проверить геометрию траекторий
@@ -88,8 +88,23 @@ def build_report(calibration, config):
         # The return along the same segment reverses the joint angles of
         # the outward leg, including any wrap around the negative X axis.
         diagnostics[cell]["branches"] = check(park, above, f"парковка ↔ {cell}", cell, both=True)
-        check(above, replace(above, z=round(config.grip_z, 3)), f"{cell}, высота захвата", cell)
-        check(above, replace(above, z=round(config.release_z, 3)), f"{cell}, высота отпускания", cell)
+        grip, release = config.grip_z, config.release_z
+        if calibration.local_z:
+            offset = calibration.z_offset(chess.parse_square(cell))
+            diagnostics[cell]["z_offset_mm"] = round(offset, 6)
+            try:
+                grip = config.corrected_z(grip, offset)
+                release = config.corrected_z(release, offset)
+                for symbol in config.piece_heights:
+                    for z in config.piece_z(chess.Piece.from_symbol(symbol)):
+                        config.corrected_z(z, offset)
+            except ValueError as error:
+                issue = f"{cell} — {error}"
+                diagnostics[cell]["issues"].append(issue)
+                issues.append(issue)
+                continue
+        check(above, replace(above, z=round(grip, 3)), f"{cell}, высота захвата", cell)
+        check(above, replace(above, z=round(release, 3)), f"{cell}, высота отпускания", cell)
 
     for left, right in combinations(travel, 2):
         if not check(travel[left], travel[right], f"{left} ↔ {right}"):
@@ -100,10 +115,17 @@ def build_report(calibration, config):
     ux, uy = calibration.h1.x - calibration.a1.x, calibration.h1.y - calibration.a1.y
     vx, vy = calibration.a8.x - calibration.a1.x, calibration.a8.y - calibration.a1.y
 
+    deviations = {}
+    for name, point in calibration.anchors.items():
+        square = chess.parse_square(name)
+        fitted = calibration.plane(chess.square_file(square), chess.square_rank(square))
+        deviations[name] = math.hypot(point.x - fitted.x, point.y - fitted.y)
     return {
-        "version": 1,
+        **calibration.map_data(),
+        "fit": {"deviation_xy_mm": deviations,
+                "rms_xy_mm": math.sqrt(sum(d*d for d in deviations.values()) / len(deviations)),
+                "worst": max(deviations, key=deviations.get)},
         "link_lengths_mm": [config.link1, config.link2],
-        "anchors": {cell: asdict(getattr(calibration, cell)) for cell in CALIBRATION_SQUARES},
         "cells": {cell: asdict(point) for cell, point in points.items()},
         "diagnostics": diagnostics,
         "grid": {
@@ -136,6 +158,15 @@ def save_report(report, path):
 def print_checks(report, output, *, issue_limit=8):
     checks = report["checks"]
     grid = report["grid"]
+    fit = report["fit"]
+    deviations = fit["deviation_xy_mm"]
+    worst = fit["worst"]
+    if len(deviations) > 3:
+        output(f"Замеров {len(deviations)}. Отклонения от общей сетки XY до поправок, мм. "
+               f"Среднеквадратичное {fit['rms_xy_mm']:.2f}, максимум {worst} {deviations[worst]:.2f}.")
+        output("  ".join(f"{cell} {mm:.2f}" for cell, mm in sorted(deviations.items(), key=lambda p: -p[1])))
+    else:
+        output("Три замера задают сетку. Для оценки отклонений добавьте ещё клетки.")
     output(f"Шаг клетки: {grid['file_step_mm']:.2f} × {grid['rank_step_mm']:.2f} мм, "
            f"угол между осями: {grid['angle_degrees']:.2f}°.")
     output(f"Достижимо на высоте переноса: {checks['reachable_cells']}/64 клеток. "
@@ -180,18 +211,15 @@ def run_calibration(arm, output_path, *, speed=5.0, read=input, output=print):
                 arm.jog(target, speed=speed)
             elif command == "mark":
                 cell = argument.lower()
-                if cell not in CALIBRATION_SQUARES:
-                    raise ValueError("Запишите одну из опорных клеток: a1, h1, a8")
+                if cell not in chess.SQUARE_NAMES:
+                    raise ValueError("Укажите клетку от a1 до h8")
                 anchors[cell] = arm.position
                 output(f"{cell} записана: {describe_point(arm.position)} мм")
             elif command == "marks":
-                for cell in CALIBRATION_SQUARES:
+                for cell in dict.fromkeys((*CALIBRATION_SQUARES, *anchors)):
                     output(f"{cell}  {describe_point(anchors[cell]) if cell in anchors else 'ожидает замера'}")
             elif command in ("map", "check", "save"):
-                missing = [cell for cell in CALIBRATION_SQUARES if cell not in anchors]
-                if missing:
-                    raise ValueError("Запишите опорные точки: " + ", ".join(missing))
-                report = build_report(BoardCalibration(**anchors), arm.config)
+                report = build_report(BoardCalibration.fit(anchors), arm.config)
                 if command == "map":
                     output("Координаты центров и высота указателя, мм")
                     for cell, point in report["cells"].items():
